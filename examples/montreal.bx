@@ -1,0 +1,63 @@
+/*
+  A café in Montreal gets the orders of the day from its till, as a spreadsheet
+  saved in French: `;` between the cells, prices with a comma. It adds them up,
+  says what is wrong with the file, and writes a list for the kitchen.
+
+    cd examples && binx run montreal.bx
+*/
+
+import csv.{Column, Row}
+
+let FROM_THE_TILL = """
+no;article;prix;pour emporter;note
+101;latte;5,25;oui;
+102;bagel, sésame;4,50;non;"dit ""sans beurre"""
+103;croissant;trois dollars;non;
+104;tarte au sucre;6,75;oui;=HYPERLINK(1)
+"""
+
+#[Row]
+type Order {
+  #[Column(name: "no")]
+  id: Int = 0
+
+  #[Column(name: "article")]
+  item: String = ""
+
+  #[Column(name: "prix")]
+  price: Decimal = 0.0
+
+  #[Column(name: "pour emporter")]
+  to_go: Bool = false
+  note: String? = none
+}
+
+#[Row]
+type Line {
+  item: String = ""
+  note: String? = none
+}
+
+fn main() -> ! {
+  // The separator and the comma of the prices, from the file itself
+  var format = csv.guess(FROM_THE_TILL)
+  format.yes = "oui"
+  format.no = "non"
+
+  // Every row that can be read, and what is wrong with the others
+  let read = Order.checked_rows(csv.read_with(FROM_THE_TILL, format))
+  for problem in read.problems {
+    print(problem.text())
+  }
+
+  var total: Decimal = 0.0
+  var lines: List[Line] = []
+  for order in read.items {
+    total += order.price
+    lines.push(Line(order.item, order.note))
+  }
+  print("{read.items.len()} orders, {total} $\n")
+
+  // Somebody will open this one in a spreadsheet: no formula may run there
+  print(Line.to_csv_with(lines, csv.Format(formulas: "marked")))
+}

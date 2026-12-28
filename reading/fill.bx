@@ -1,0 +1,275 @@
+/*
+  reading/fill.bx: rows as values of a type marked #[Row]. An inner part of the
+  csv package: use `import csv`.
+
+  The functions that #[Row] adds (csv.bx) ask a Filler for each field. The
+  numbers of a column are read all at once, before anything is made of them.
+
+  A function that changes a value can't fail in BinX, so what doesn't fit goes
+  into a channel, `wrongs`, that is looked at when the rows are filled.
+*/
+
+import json
+import math
+import reading.cells.{ODD}
+import reading.rows.{Rows}
+import reading.scan.{end_of, start_of}
+import reading.values.{Problem}
+import time
+
+// Cells that are read at once when they fill a type: few enough to stay in the
+// processor's cache.
+let WINDOW = 32_768
+
+// What was read of a file: the values, and what is wrong with the rows that
+// aren't there.
+type Checked[T] {
+  items: List[T]
+  problems: List[Problem]
+}
+
+// A cell that doesn't fit its field.
+type Wrong {
+  row: Int
+  place: Int
+  what: String
+}
+
+type Filler {
+  rows: Rows
+
+  // The text the rows are in; "" when cells can't be taken from it as they are.
+  text: String
+  plain: Bool
+
+  // For each field, its column: -1 when there is none, and the field keeps
+  // its default. And how it's read, for reading/cells.bx.
+  places: List[Int] = []
+  wanted: List[Int] = []
+
+  // What reading/cells.bx made of the cells: row after row, one for each field.
+  ready: List[Int] = []
+
+  wrongs: Channel[Wrong]
+
+  // The fields that no column is for.
+  missing: List[String] = []
+
+  // ================================================================ the columns
+
+  // The next field: the column at `place`, or, when that is under 0, the one
+  // called `name`, or `other`. `needed`: it's wrong when there is none.
+  var fn column(self, place: Int, name: String, other: String, needed: Bool, kind: String) {
+    var at = place
+    if at < 0 {
+      at = rows.place_of(self.rows, name)
+      if at == rows.NONE and other != "" {
+        at = rows.place_of(self.rows, other)
+      }
+    } else if at >= self.rows.names().len() and self.rows.names().len() > 0 {
+      at = rows.NONE
+    }
+    if at == rows.SEVERAL or at < 0 and needed {
+      self.missing.push("{values.shown(name)}{at == rows.SEVERAL ? " (there are several)" : ""}")
+    }
+
+    let how = match kind {
+      "Int" -> cells.WHOLE
+      "Int?" -> cells.WHOLE
+      "Float" -> cells.REAL
+      "Float?" -> cells.REAL
+      "String" -> self.plain ? cells.CELL : cells.SLOW
+      "String?" -> self.plain ? cells.CELL : cells.SLOW
+      _ -> cells.SLOW
+    }
+    self.places.push(at)
+    self.wanted.push(at < 0 ? cells.SLOW : at << 2 | how)
+  }
+
+  // Every field was told.
+  var fn start(self) {
+    self.ready = rows.filled(self.rows, self.wanted)
+  }
+
+  // ================================================================ one cell
+
+  // Whether field `k` has a column.
+  fn has(self, k: Int) -> Bool {
+    self.places[k] >= 0
+  }
+
+  // Whether field `k` has nothing to read in this row: a cell that stands for
+  // `none`.
+  fn nothing(self, k: Int, row: Int, as_text: Bool) -> Bool {
+    rows.is_none_at(self.rows, row, self.places[k], as_text)
+  }
+
+  fn refuse(self, k: Int, row: Int, what: String) {
+    self.wrongs.send(Wrong(row, self.places[k], what))
+  }
+
+  // Keeps the failure of a reader as what is wrong with the cell.
+  private fn lost(self, k: Int, row: Int, wanted: String) {
+    let text = rows.text_at(self.rows, row, self.places[k]) catch _ { "" }
+    self.refuse(k, row, values.not_a(text, wanted))
+  }
+
+  @inline
+  fn string(self, k: Int, row: Int) -> String {
+    let cell = self.ready[row * self.wanted.len() + k]
+    if cell != ODD {
+      return self.text.slice(start_of(cell), end_of(cell))
+    }
+    self.odd_string(k, row)
+  }
+
+  private fn odd_string(self, k: Int, row: Int) -> String {
+    match rows.bytes_at(self.rows, row, self.places[k]) {
+      some(b) -> match b.to_string() {
+        some(text) -> text
+        none -> {
+          self.refuse(k, row, "it isn't UTF-8")
+          ""
+        }
+      }
+      none -> {
+        self.refuse(k, row, "the row is too short to have it")
+        ""
+      }
+    }
+  }
+
+  @inline
+  fn int(self, k: Int, row: Int) -> Int {
+    let n = self.ready[row * self.wanted.len() + k]
+    if n != ODD {
+      return n
+    }
+    rows.int_at(self.rows, row, self.places[k]) catch _ {
+      self.lost(k, row, "a whole number")
+      0
+    }
+  }
+
+  @inline
+  fn float(self, k: Int, row: Int) -> Float {
+    let bits = self.ready[row * self.wanted.len() + k]
+    if bits != ODD {
+      return math.float_from_bits(bits)
+    }
+    rows.float_at(self.rows, row, self.places[k]) catch _ {
+      self.lost(k, row, "a number")
+      0.0
+    }
+  }
+
+  fn decimal(self, k: Int, row: Int) -> Decimal {
+    rows.decimal_at(self.rows, row, self.places[k]) catch _ {
+      self.lost(k, row, "a number")
+      0.to_decimal()
+    }
+  }
+
+  fn bool(self, k: Int, row: Int) -> Bool {
+    rows.bool_at(self.rows, row, self.places[k]) catch _ {
+      self.lost(k, row, "true or false")
+      false
+    }
+  }
+
+  fn moment(self, k: Int, row: Int, layout: String) -> time.Time {
+    rows.time_at(self.rows, row, self.places[k], layout) catch _ {
+      self.lost(k, row, "a date")
+      time.from_unix(0)
+    }
+  }
+
+  // Any other type, as `json.decode` reads it: an enum from its text, a list
+  // or a type with fields from JSON. `like`: what it was, when it can't.
+  fn other[T](self, k: Int, row: Int, like: T) -> T {
+    self.maybe(k, row, some_of(like)) ?? like
+  }
+
+  // The same for a field with `?`.
+  fn maybe[T](self, k: Int, row: Int, like: T?) -> T? {
+    let text = self.string(k, row)
+    let plain: T? = json.decode(json.encode(text))
+    match plain {
+      some(v) -> v
+      none -> {
+        let read: T? = json.decode(text)
+        match read {
+          some(v) -> v
+          none -> {
+            self.refuse(k, row, "{values.shown(text)} doesn't fit")
+            like
+          }
+        }
+      }
+    }
+  }
+}
+
+private fn some_of[T](value: T) -> T? {
+  value
+}
+
+fn filler(of: Rows) -> Filler {
+  let wrongs: Channel[Wrong] = channel()
+  Filler(rows: of, text: rows.text_of(of), plain: rows.is_plain(of), wrongs: wrongs)
+}
+
+// What was wrong: every cell, in the order of the rows, and the rows, each once.
+type Faults {
+  problems: List[Problem] = []
+  rows: List[Int] = []
+}
+
+fn faults(t: Filler) -> Faults {
+  var out = Faults()
+  t.wrongs.close()
+  var row = -1
+  var from = 0
+  var line = 0
+  for w in t.wrongs {
+    // Lines are counted from the row before, not from the start each time.
+    if w.row != row {
+      let at = rows.row_from(t.rows, w.row)
+      line = row < 0 ? rows.line_at(t.rows, at) : line + rows.lines(t.rows, from, at)
+      from = at
+      row = w.row
+      out.rows.push(row)
+    }
+    out.problems.push(rows.wrong_on(t.rows, line + rows.lines_to(t.rows, from, w.row, w.place), w.row, w.place, w.what))
+  }
+  out
+}
+
+// Fails with the first problem, when there is one.
+fn refuse_first(found: List[Problem]) -> ! {
+  match found.first() {
+    some(p) -> return Invalid(p.text(), p.fields())
+    none -> {}
+  }
+}
+
+// Two lists of problems as one, by their rows.
+fn in_order(a: List[Problem], b: List[Problem]) -> List[Problem] {
+  var out: List[Problem] = []
+  var i = 0
+  for p in b {
+    while i < a.len() and a[i].row <= p.row {
+      out.push(a[i])
+      i++
+    }
+    out.push(p)
+  }
+  for k in i..a.len() {
+    out.push(a[k])
+  }
+  out
+}
+
+fn columns_of(of: Rows) -> String {
+  values.listed(of.names())
+}

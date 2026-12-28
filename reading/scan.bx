@@ -1,0 +1,409 @@
+/*
+  reading/scan.bx: finds the cells of a file. An inner part of the csv package:
+  use `import csv`.
+
+  `scan` looks at eight bytes at a time for the signs that matter (separator,
+  quote, line end) and writes down where each cell is. It copies nothing. The
+  functions here only calculate, on numbers and bytes, so LLVM compiles them.
+*/
+
+import math
+
+/*
+  A cell is one number: where it starts (31 bits), how long it is (29 bits),
+  whether it was in quotes, whether something in it has to be taken away
+  (DIRTY: doubled quotes, escapes), and whether it's the last of its row.
+*/
+let LAST = 1
+let DIRTY = 2
+let QUOTED = 4
+
+// The longest cell, and so the most data at once: 512 MB.
+let LONGEST = 0x1FFF_FFFF
+
+@inline
+fn start_of(cell: Int) -> Int {
+  cell >> 32
+}
+
+@inline
+fn end_of(cell: Int) -> Int {
+  (cell >> 32) + (cell >> 3 & LONGEST)
+}
+
+// What `scan` gives starts with HEAD numbers about the whole; the cells follow.
+let HEAD = 8
+let PROBLEM = 0 // what stopped it: 0, or one of those below
+let WHERE = 1   // at which byte
+let DONE = 2    // where the rows it gives end
+let ROWS = 3    // how many
+let WIDTH = 4   // the cells of a row; -1: any number
+let CELLS = 5   // the cells of the rows it gives, HEAD included
+let FOUND = 6   // for WRONG_WIDTH: the cells of that row
+
+let QUOTE_INSIDE = 1
+let TEXT_AFTER = 2
+let NEVER_CLOSED = 3
+let WRONG_WIDTH = 4
+
+// ================================================================ eight bytes at a time
+
+let LOW = 0x7F7F_7F7F_7F7F_7F7F
+let HIGH = -0x7F7F_7F7F_7F7F_7F7F - 1
+let EACH = 0x0101_0101_0101_0101
+
+// The highest bit of each byte is 0 where `w` has the byte of `pattern`, else 1.
+@inline
+fn others(w: Int, pattern: Int) -> Int {
+  (((w ^ pattern) & LOW) +% LOW) | (w ^ pattern)
+}
+
+// The bytes from `at` to the end, fewer than eight.
+private fn last_bytes(b: Bytes, at: Int) -> Int {
+  var w = 0
+  for i in at..b.len() {
+    w = w | b.byte(i) << ((i - at) * 8)
+  }
+  w
+}
+
+// Whether `size` bytes of `marks`, from `from`, are at `at`.
+private fn same(b: Bytes, at: Int, marks: String, from: Int, size: Int) -> Bool {
+  if at + size > b.len() {
+    return false
+  }
+  for i in 0..size {
+    if b.byte(at + i) != marks.byte(from + i) {
+      return false
+    }
+  }
+  true
+}
+
+private fn blank(c: Int) -> Bool {
+  c == 32 or c == 9
+}
+
+private fn only_blanks(b: Bytes, from: Int, to: Int) -> Bool {
+  for i in from..to {
+    if not blank(b.byte(i)) {
+      return false
+    }
+  }
+  true
+}
+
+// ================================================================ lines
+
+// Where the line at `at` ends, its line end included; -1 when it isn't there.
+// `end`: the only sign that ends a line, or -1 for the usual ones.
+fn line_end(b: Bytes, at: Int, end: Int, last: Bool) -> Int {
+  let n = b.len()
+  var i = at
+  while i < n {
+    let c = b.byte(i)
+    if c == end or end < 0 and c == 10 {
+      return i + 1
+    }
+    if end < 0 and c == 13 {
+      if i + 1 < n {
+        return b.byte(i + 1) == 10 ? i + 2 : i + 1
+      }
+      return last ? n : -1
+    }
+    i++
+  }
+  last ? n : -1
+}
+
+// Where the first line that is no comment starts; -1: it needs more data.
+private fn past_comments(b: Bytes, from: Int, last: Bool, rules: List[Int], marks: String) -> Int {
+  let n = b.len()
+  let size = rules[5]
+  var at = from
+  while at >= 0 and at < n {
+    if at + size > n and not last {
+      return -1
+    }
+    if not same(b, at, marks, rules[1], size) {
+      return at
+    }
+    at = line_end(b, at, rules[4], last)
+  }
+  at
+}
+
+// ================================================================ the cells
+
+/*
+  The rows of `b` that start at `from`, until `most` numbers are written.
+  `last`: nothing comes after `b`; without it, a row that isn't whole is left
+  for the next time. `rules` and `marks` are from Format.rules().
+*/
+@noinline
+fn scan(b: Bytes, from: Int, last: Bool, most: Int, rules: List[Int], marks: String) -> List[Int] {
+  let n = b.len()
+  let sep = rules[0]
+  let sep_size = rules[1]
+  let quote = rules[2]
+  let escape = rules[3]
+  let end = rules[4]
+  let comment = rules[5] > 0
+  var width = rules[6]
+  let tolerant = rules[7] & 1 != 0
+  let trim = rules[7] & 2 != 0
+  let blank_lines = rules[7] & 4 != 0
+  let doubled = rules[7] & 8 != 0
+  let codes = rules[7] & 16 != 0
+
+  // Each sign eight times. One that isn't there counts as another that is.
+  let seps = EACH *% sep
+  let quotes = EACH *% (quote < 0 ? sep : quote)
+  let ends = EACH *% (end < 0 ? 10 : end)
+  let returns = EACH *% (end < 0 ? 13 : end)
+  let escapes = EACH *% (codes ? escape : sep)
+  let inside = EACH *% (escape < 0 ? quote : escape)
+
+  var out: List[Int] = [0, 0, from, 0, width, HEAD, 0, 0]
+  var start = from
+  var count = 0
+  var rows = 0
+  var signs = 0
+  var going = true
+  var ended = false
+  var escaped = -1 // after the last sign with an escape before it
+
+  if comment {
+    start = past_comments(b, from, last, rules, marks)
+    going = start >= 0
+    out[DONE] = going ? start : from
+  }
+  var base = start
+
+  while going {
+    var mask = 1
+    if base + 8 <= n {
+      let w = b.int64_le(base)
+      mask = others(w, seps) & others(w, quotes) & others(w, ends) & others(w, returns) & HIGH ^ HIGH
+      if codes {
+        mask = mask | (others(w, escapes) & HIGH ^ HIGH)
+      }
+    } else if base < n {
+      let w = last_bytes(b, base)
+      mask = others(w, seps) & others(w, quotes) & others(w, ends) & others(w, returns) & others(w, escapes) & HIGH ^ HIGH
+      mask = mask & ((1 << ((n - base) * 8)) - 1)
+    } else {
+      // The end of the data ends a row too.
+      if not last or ended or start >= n and count == 0 {
+        break
+      }
+      ended = true
+      base = n
+    }
+
+    while mask != 0 {
+      let at = base + (math.trailing_zeros(mask) >> 3)
+      mask = mask & (mask -% 1)
+      let x = ended ? 10 : b.byte(at)
+
+      // The cell is from `a` to `z`, and what comes next is at `after`.
+      var a = start
+      var z = at
+      var after = ended ? n : at + 1
+      var ends_cell = true
+      var ends_row = false
+
+      if x == sep {
+        if sep_size > 1 {
+          if at + sep_size > n and not last {
+            going = false
+            break
+          }
+          if not same(b, at, marks, 0, sep_size) {
+            continue
+          }
+          after = at + sep_size
+          base = after - 8
+          mask = 0
+        }
+      } else if x == quote {
+        if at != start and not (trim and only_blanks(b, start, at)) {
+          if tolerant {
+            continue
+          }
+          out[PROBLEM] = QUOTE_INSIDE
+          out[WHERE] = at
+          going = false
+          break
+        }
+
+        // In quotes: only a quote or an escape matters.
+        signs = QUOTED
+        a = at + 1
+        z = -1
+        var p = a
+        while p < n {
+          if p + 8 <= n {
+            let w = b.int64_le(p)
+            let found = others(w, quotes) & others(w, inside) & HIGH ^ HIGH
+            if found == 0 {
+              p += 8
+              continue
+            }
+            p += math.trailing_zeros(found) >> 3
+          } else if b.byte(p) != quote and b.byte(p) != escape {
+            p++
+            continue
+          }
+
+          if p + 1 >= n and not last {
+            break
+          }
+          if b.byte(p) != quote or doubled and p + 1 < n and b.byte(p + 1) == quote {
+            signs = signs | DIRTY
+            p += 2
+            continue
+          }
+
+          // It closes the cell if a separator or a line end comes next.
+          var e = p + 1
+          while trim and e < n and blank(b.byte(e)) and b.byte(e) != sep {
+            e++
+          }
+          if e >= n {
+            if last {
+              z = p
+              after = n
+              ends_row = true
+            }
+            break
+          }
+          let y = b.byte(e)
+          if y == sep and e + sep_size > n and not last {
+            break
+          }
+          if y == sep and (sep_size == 1 or same(b, e, marks, 0, sep_size)) {
+            z = p
+            after = e + sep_size
+            break
+          }
+          if y == end or end < 0 and (y == 10 or y == 13) {
+            after = line_end(b, e, end, last)
+            if after >= 0 {
+              z = p
+              ends_row = true
+            }
+            break
+          }
+          if not tolerant {
+            out[PROBLEM] = TEXT_AFTER
+            out[WHERE] = e
+            break
+          }
+          p++
+        }
+
+        if z < 0 {
+          if not last or out[PROBLEM] != 0 {
+            going = false
+            break
+          }
+          if not tolerant {
+            out[PROBLEM] = NEVER_CLOSED
+            out[WHERE] = at
+            going = false
+            break
+          }
+          z = n
+          after = n
+          ends_row = true
+        }
+        base = after - 8
+        mask = 0
+      } else if x == escape and codes and not ended {
+        // The sign after it is text, whatever it is.
+        if at + 1 >= n and not last {
+          going = false
+          break
+        }
+        signs = signs | DIRTY
+        escaped = at + 2
+        base = escaped - 8
+        mask = 0
+        ends_cell = false
+      } else {
+        ends_row = true
+        if x == 13 and end < 0 {
+          after = line_end(b, at, end, last)
+          if after < 0 {
+            going = false
+            break
+          }
+          if after == at + 2 {
+            base = after - 8
+            mask = 0
+          }
+        }
+      }
+
+      if ends_cell {
+        if trim and x != quote {
+          while a < z and blank(b.byte(a)) {
+            a++
+          }
+          while a < z and z != escaped and blank(b.byte(z - 1)) {
+            z--
+          }
+        }
+        if not ends_row {
+          out.push(a << 32 | (z - a) << 3 | signs)
+          count++
+          signs = 0
+          start = after
+        } else {
+          start = after
+          if count > 0 or at != a or x == quote or blank_lines {
+            out.push(a << 32 | (z - a) << 3 | signs | LAST)
+            count++
+            signs = 0
+            if count != width and width >= 0 {
+              if width > 0 {
+                out[PROBLEM] = WRONG_WIDTH
+                out[WHERE] = after
+                out[FOUND] = count
+                going = false
+                break
+              }
+              width = count
+            }
+            count = 0
+            rows++
+            out[CELLS] = out.len()
+          }
+          out[DONE] = after
+          if comment {
+            let next = past_comments(b, after, last, rules, marks)
+            if next < 0 {
+              going = false
+              break
+            }
+            if next != after {
+              start = next
+              base = next - 8
+              mask = 0
+              out[DONE] = next
+            }
+          }
+          if out.len() >= most {
+            going = false
+            break
+          }
+        }
+      }
+    }
+    base += 8
+  }
+  out[ROWS] = rows
+  out[WIDTH] = width
+  out
+}

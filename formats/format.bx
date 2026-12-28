@@ -1,0 +1,250 @@
+/*
+  formats/format.bx: how a file is written, and what reading and writing do
+  with it. An inner part of the csv package: use `import csv`.
+*/
+
+// ================================================================ the choices
+
+// The formats that have a name.
+enum Kind {
+  Comma = "comma"         // RFC 4180: what most programs write
+  Semicolon = "semicolon" // Excel in French, German, Portuguese...
+  Tab = "tab"             // TSV
+  Pipe = "pipe"
+  Ascii = "ascii"         // the signs 31 and 30, which no text has
+  Mysql = "mysql"         // `select ... into outfile`, `mysqldump --tab`
+  Postgres = "postgres"   // `copy ... to`
+}
+
+// Where spaces and tabs at both ends are left out.
+enum Trim {
+  Nothing = "nothing"
+  Names = "names" // of the header's names
+  Cells = "cells" // of the rows
+  All = "all"
+}
+
+// What happens to a row that can't be read.
+enum WrongRows {
+  Refused = "refused" // reading fails, and says where
+  Skipped = "skipped" // it goes on without it: `rows.problems` lists them
+}
+
+// Which cells are written in quotes.
+enum Quoting {
+  WhenNeeded = "when-needed"
+  Always = "always"
+  Texts = "texts" // all but the numbers
+  Never = "never" // writing fails if a cell needs them
+}
+
+// Texts that a spreadsheet would run as a formula, like `=1+1`.
+enum Formulas {
+  Kept = "kept"           // written as they are
+  Marked = "marked"       // with `formula_mark` before them; reading takes it away
+  Forbidden = "forbidden" // writing fails
+}
+
+// ================================================================ the format
+
+/*
+  Everything has a usual value: `csv.Format(separator: ";")` changes one.
+*/
+type Format {
+  // Between two cells: up to 8 bytes, like "::".
+  separator: String = ","
+
+  // Around a cell that has a separator or a line end in it; "": none.
+  quote: String = "\""
+
+  // Before a quote that belongs to the text, as in \"; "": none.
+  escape: String = ""
+
+  // A quote written twice is one that belongs to the text.
+  doubled: Bool = true
+
+  // The escape counts outside quotes too, and \n, \t, \0 are signs of their
+  // own: MySQL and PostgreSQL write so.
+  codes: Bool = false
+
+  // Ends each row that is written. Reading takes "\n", "\r\n" and "\r" for
+  // the same; any other sign is the only one that ends a row.
+  row_end: String = "\n"
+
+  // Lines that start with this are passed over; "": none.
+  comment: String = ""
+
+  // The first row has the names of the columns.
+  header: Bool = true
+
+  // The names of the columns, for a file without them, or instead of its own.
+  names: List[String] = []
+
+  // So many lines come before the first row.
+  skip_lines: Int = 0
+
+  // The cells every row must have; 0: as many as the first row.
+  width: Int = 0
+
+  // Rows may have different numbers of cells.
+  uneven: Bool = false
+
+  trim: Trim = Nothing
+
+  // Reads quotes that are out of place as part of the text.
+  tolerant: Bool = false
+
+  // A blank line is a row with one empty cell, and isn't passed over.
+  blank_lines: Bool = false
+
+  wrong_rows: WrongRows = Refused
+
+  // A stream keeps at most so many bytes while it waits for a row's end.
+  largest_row: Int = 67_108_864
+
+  // "Postal code", "postal-code" and "postal_code" are the same name.
+  loose_names: Bool = false
+
+  // How `none` is written.
+  empty: String = ""
+
+  // How a Bool is written. Reading takes true, false, 1 and 0 too.
+  yes: String = "true"
+  no: String = "false"
+
+  // How a time.Time is written, as "DD/MM/YYYY"; "": as 2026-12-28T09:30:00Z.
+  dates: String = ""
+
+  // Floats and Decimals are written 12,50. Reading takes 1 234,50 too.
+  decimal_comma: Bool = false
+
+  quoting: Quoting = WhenNeeded
+  formulas: Formulas = Kept
+  formula_mark: String = "'"
+
+  // The three bytes that tell Excel the file is UTF-8 come first. Reading
+  // always passes over them.
+  bom: Bool = false
+
+  // The rules of this format: Invalid when its settings can't go together.
+  fn rules(self) -> Rules! {
+    let quote = one_sign(self.quote, "quote")
+    let twice = self.quote != "" and self.quote == self.escape
+    let escape = twice ? -1 : one_sign(self.escape, "escape")?
+    let end = match self.row_end {
+      "\n", "\r\n", "\r" -> -1
+      "" -> return Invalid(said("row_end", "is empty"))
+      _ -> one_sign(self.row_end, "row_end")
+    }
+
+    if self.separator == "" or self.separator.len() > 8 {
+      return Invalid(said("separator", "has 1 to 8 bytes"))
+    }
+    if self.comment.len() > 8 {
+      return Invalid(said("comment", "has up to 8 bytes"))
+    }
+    for part in [self.separator, self.comment] {
+      for i in 0..part.len() {
+        let c = part.byte(i)
+        if c == 10 or c == 13 or c == quote or c == escape or c == end {
+          return Invalid(said(part == self.separator ? "separator" : "comment", "has a line end, the quote or the escape in it"))
+        }
+      }
+    }
+    if self.comment.starts_with(self.separator) {
+      return Invalid(said("comment", "starts with the separator"))
+    }
+    if end >= 0 and (quote == end or escape == end) {
+      return Invalid(said("row_end", "is the quote or the escape"))
+    }
+    if self.codes and escape < 0 {
+      return Invalid(said("codes", "needs an escape"))
+    }
+    if self.codes and (is_letter(self.separator) or is_letter(self.quote) or is_letter(self.comment) or is_letter(self.row_end)) {
+      return Invalid(said("codes", "gives letters and digits after the escape a meaning: no other setting can be one"))
+    }
+    if self.width < 0 or self.skip_lines < 0 or self.largest_row < 1 {
+      return Invalid(said("width, skip_lines or largest_row", "is too small"))
+    }
+
+    if self.formulas == Marked and self.formula_mark == "" {
+      return Invalid(said("formula_mark", "is empty"))
+    }
+
+    let flags = (
+      (self.tolerant ? TOLERANT : 0)
+      + (self.trim == Cells or self.trim == All ? TRIM : 0)
+      + (self.blank_lines ? BLANK_LINES : 0)
+      + (self.doubled or twice ? DOUBLED : 0)
+      + (self.codes ? CODES : 0)
+    )
+    let width = self.uneven ? -1 : self.width
+    Rules(
+      numbers: [self.separator.byte(0), self.separator.len(), quote, escape, end, self.comment.len(), width, flags],
+      marks: self.separator + self.comment,
+      quote: quote,
+      escape: escape,
+      end: end
+    )
+  }
+}
+
+// A format by its name.
+fn format(kind: Kind) -> Format {
+  match kind {
+    Comma -> Format()
+    Semicolon -> Format(separator: ";")
+    Tab -> Format(separator: "\t")
+    Pipe -> Format(separator: "|")
+    Ascii -> Format(separator: sign(31), quote: "", row_end: sign(30))
+    Mysql, Postgres -> Format(separator: "\t", quote: "", escape: "\\", codes: true, header: false, blank_lines: true, empty: "\\N")
+  }
+}
+
+// A text of one ASCII sign.
+private fn sign(code: Int) -> String {
+  let bytes: List[Byte] = [code]
+  bytes.to_bytes().to_string() ?? ""
+}
+
+// ================================================================ the rules
+
+/*
+  A Format that was checked, as the scanner takes it (reading/scan.bx).
+  `marks` is the separator, and the comment after it.
+*/
+type Rules {
+  numbers: List[Int]
+  marks: String
+  quote: Int
+  escape: Int
+  end: Int
+}
+
+let TOLERANT = 1
+let TRIM = 2
+let BLANK_LINES = 4
+let DOUBLED = 8
+let CODES = 16
+
+// The byte of a setting that is one ASCII sign; -1 for none.
+private fn one_sign(text: String, name: String) -> Int! {
+  if text == "" {
+    return -1
+  }
+  if text.len() != 1 or text == "\n" or text == "\r" {
+    return Invalid(said(name, "is one ASCII sign, not \"{text}\""))
+  }
+  text.byte(0)
+}
+
+// Whether a setting starts with a letter or a digit.
+private fn is_letter(text: String) -> Bool {
+  let c = text == "" ? 0 : text.byte(0)
+  c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122
+}
+
+// What is wrong with a setting.
+private fn said(name: String, what: String) -> String {
+  "csv.Format: {name} {what}"
+}

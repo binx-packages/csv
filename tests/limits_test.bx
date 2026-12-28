@@ -1,0 +1,15 @@
+import csv
+import reading.cursor
+
+fn test_too_much_data_at_once() -> ! {
+  // The real limit, 512 MB, takes too much memory for a test.
+  var c = cursor.cursor(csv.Format(), csv.Position())
+  c.data = "a,b\n1,2\n".to_bytes()
+  c.last = true
+  c.largest = 7
+  c.step(100)
+  match c.wrong {
+    some(p) -> assert_eq(p.text(), "line 1: more than 0 MB at once. csv.stream reads a file of any size")
+    none -> panic("it was read")
+  }
+}

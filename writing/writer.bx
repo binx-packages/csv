@@ -1,0 +1,410 @@
+/*
+  writing/writer.bx: rows as text. An inner part of the csv package: use
+  `import csv`.
+*/
+
+import formats.format.{Format}
+import reading.values.{needs_mark, shown}
+import time
+import writing.signs.{ENDS, MUST, PLAIN, REAL, TEXT, WHOLE}
+
+// So many cells are kept, and then written at once.
+let PIECE = 4096
+
+// And so many whole rows.
+let ROWS = 256
+
+/*
+  Writes a file a row or a cell at a time:
+
+    var w = csv.writer()
+    w.row(["city", "total"])
+    w.text("Montreal")
+    w.decimal(12.50)
+    w.end_row()
+    fs.write_bytes("orders.csv", w.bytes())
+
+  Every row must have as many cells as the first one, unless the format is
+  `uneven`. What can't be written is told by `bytes()` and `text_so_far()`,
+  which fail: a function that changes a value can't.
+*/
+type Writer {
+  private format: Format
+  private how: List[Int]
+  private marks: String
+
+  // A cell that would need quotes can't be written.
+  private quoteless: Bool
+
+  // What a number is: a text, when the separator could be a part of one.
+  private number: Int
+
+  // A text has to be looked at when it comes.
+  private careful: Bool
+
+  // Whole rows can be put together at once, and looked at later.
+  private simple: Bool
+
+  // Rows that weren't written yet, each as one text without its end, and the
+  // cells it was made of. They come before `ops`.
+  private lines: List[String] = []
+  private made_of: List[List[String]] = []
+
+  // Cells that weren't written yet: a number for each (see signs.bx), and the
+  // bytes of the texts among them.
+  private ops: List[Int] = []
+  private texts: List[Byte] = []
+
+  // What was written, in pieces: texts, until one isn't UTF-8.
+  private out: List[String] = []
+  private raw_out: List[Byte] = []
+  private is_text: Bool = true
+
+  private count: Int = 0
+  private width: Int
+  private rows: Int = 0
+  private wrong: String = ""
+
+  // ================================================================ rows
+
+  // A row of texts.
+  var fn row(self, cells: List[String]) {
+    if self.simple and self.ops.len() == 0 and cells.len() > 1 {
+      if cells.len() != self.width {
+        self.check_width(cells.len())
+      }
+      self.lines.push(cells.join(self.format.separator))
+      self.made_of.push(cells)
+      self.rows++
+      if self.lines.len() >= ROWS {
+        self.put()
+      }
+      return
+    }
+    for c in cells {
+      self.text(c)
+    }
+    self.end_row()
+  }
+
+  // The row is whole.
+  var fn end_row(self) {
+    let at = self.ops.len() - 1
+    if self.count != self.width or self.count < 2 {
+      self.check_width(self.count)
+      if self.count == 1 and not self.format.blank_lines and self.is_empty(at) {
+        if self.format.codes {
+          self.refuse("one empty cell, which is a blank line: csv.Format(blank_lines: true) writes it and reads it")
+        }
+        self.must(at, "one empty cell")
+      }
+    }
+    if at >= 0 {
+      self.ops[at] = self.ops[at] | ENDS
+    }
+    self.count = 0
+    self.rows++
+    if at > PIECE {
+      self.put()
+    }
+  }
+
+  // ================================================================ cells
+
+  var fn text(self, s: String) {
+    if self.careful {
+      self.text_with_care(s)
+      return
+    }
+    self.texts.append(s.to_bytes())
+    self.ops.push(self.texts.len() << 4 | TEXT)
+    self.count++
+  }
+
+  var fn int(self, n: Int) {
+    if n > -100_000_000 and n < 100_000_000 and self.number == PLAIN {
+      self.ops.push(n << 4 | WHOLE)
+      self.count++
+    } else {
+      self.number_text("{n}")
+    }
+  }
+
+  var fn float(self, x: Float) {
+    let p = signs.parts(x)
+    if p != signs.OTHER and self.number == PLAIN and not self.format.decimal_comma {
+      self.ops.push(p << 4 | REAL)
+      self.count++
+    } else {
+      self.number_text("{x}")
+    }
+  }
+
+  var fn decimal(self, d: Decimal) {
+    self.number_text("{d}")
+  }
+
+  // As the format's `yes` or `no`.
+  var fn bool(self, on: Bool) {
+    self.text(on ? self.format.yes : self.format.no)
+  }
+
+  // As the format's `dates` says, or 2026-12-28T09:30:00Z.
+  var fn time(self, t: time.Time) {
+    self.time_as(t, self.format.dates)
+  }
+
+  var fn time_as(self, t: time.Time, layout: String) {
+    self.text(layout == "" ? t.iso() : t.format(layout))
+  }
+
+  // What the format writes for `none`: nothing, usually.
+  var fn nothing(self) {
+    self.cell(self.format.empty.to_bytes(), PLAIN)
+  }
+
+  // Bytes that may not be UTF-8. Then the whole isn't a text: take `bytes()`.
+  var fn raw(self, data: Bytes) {
+    match data.to_string() {
+      some(s) -> self.text(s)
+      none -> self.cell(data, TEXT)
+    }
+  }
+
+  // ================================================================ what was written
+
+  // All that was written so far. Invalid when something couldn't be.
+  fn bytes(self) -> Bytes! {
+    let w = self.finished()
+    w.is_text ? w.out.join("").to_bytes() : w.raw_out.to_bytes()
+  }
+
+  fn text_so_far(self) -> String! {
+    let w = self.finished()
+    if not w.is_text {
+      return Invalid("csv: a cell that was written isn't UTF-8: take bytes(), not a text")
+    }
+    w.out.join("")
+  }
+
+  private fn finished(self) -> Writer! {
+    var w = self
+    w.put()
+    if w.wrong != "" {
+      return Invalid(w.wrong)
+    }
+    w
+  }
+
+  // Forgets what was written, and goes on: the next `bytes()` has only the
+  // rows that came after. For a file that is written a piece at a time.
+  var fn clear(self) {
+    self.put()
+    self.out = []
+    self.raw_out = []
+    self.is_text = true
+  }
+
+  // How many rows were written.
+  fn len(self) -> Int {
+    self.rows
+  }
+
+  // ================================================================ inside
+
+  private var fn cell(self, data: Bytes, kind: Int) {
+    self.texts.append(data)
+    self.ops.push(self.texts.len() << 4 | kind)
+    self.count++
+  }
+
+  private var fn number_text(self, given: String) {
+    self.cell((self.format.decimal_comma ? given.replace(".", ",") : given).to_bytes(), self.number)
+  }
+
+  // The rare rows: without cells, with one, or with another number of them.
+  private var fn check_width(self, count: Int) {
+    if count == 0 {
+      self.refuse("a row without cells")
+    } else if self.width == 0 {
+      self.width = count
+    } else if count != self.width and self.width > 0 {
+      self.refuse("{count} cells, where there should be {self.width}. csv.Format(uneven: true) writes such rows")
+    }
+  }
+
+  // Whether cell `at`, the only one of its row, has nothing in it.
+  private fn is_empty(self, at: Int) -> Bool {
+    if self.ops[at] & signs.KIND >= WHOLE {
+      return false
+    }
+    var k = at - 1
+    while k >= 0 and self.ops[k] & signs.KIND >= WHOLE {
+      k--
+    }
+    self.ops[at] >> 4 == (k < 0 ? 0 : self.ops[k] >> 4)
+  }
+
+  // A text that a spreadsheet could run, that starts as a comment does, or
+  // that would be read as another one.
+  private var fn text_with_care(self, given: String) {
+    var s = given
+    let f = self.format
+    if f.formulas != format.Kept and needs_mark(s.to_bytes(), f.formulas == format.Marked ? f.formula_mark : "") {
+      if f.formulas == format.Forbidden {
+        self.refuse("{shown(s)} is a formula for a spreadsheet")
+      }
+      s = f.formula_mark + s
+    }
+    self.cell(s.to_bytes(), TEXT)
+
+    let at = self.ops.len() - 1
+    if self.count == 1 and f.comment != "" and s.starts_with(f.comment) {
+      self.must(at, "a cell that starts as a comment")
+    } else if f.empty != "" and s == f.empty and not f.codes {
+      self.must(at, "the text that stands for none")
+    } else if (f.trim == format.Cells or f.trim == format.All) and s != s.trim() {
+      self.must(at, "spaces around a cell, which `trim` takes away")
+    }
+  }
+
+  // Cell `at` needs quotes, for the reason `what`.
+  private var fn must(self, at: Int, what: String) {
+    if self.quoteless {
+      self.refuse("{what}, and the format has no quotes")
+    }
+    self.ops[at] = self.ops[at] | MUST
+  }
+
+  // Keeps the first thing that is wrong.
+  private var fn refuse(self, what: String) {
+    if self.wrong == "" {
+      self.wrong = "csv: row {self.rows + 1}: {what}"
+    }
+  }
+
+  // Writes what was kept.
+  private var fn put(self) {
+    if self.lines.len() > 0 {
+      self.put_lines()
+    }
+    if self.count > 0 {
+      self.refuse("the last row has no end: end_row() is missing")
+    }
+    if self.ops.len() == 0 {
+      return
+    }
+    let texts = self.texts.to_bytes()
+    if self.quoteless and signs.first_needing(texts, self.ops, self.how) >= 0 {
+      self.refuse("a cell has a separator, a quote or a line end in it, and the format has no quotes")
+    }
+    self.keep(signs.written(texts, self.ops, self.how, self.marks, false).to_bytes())
+    self.texts = []
+    self.ops.truncate(0)
+  }
+
+  // Keeps what signs.written made.
+  private var fn keep(self, made: Bytes) {
+    let piece = made.slice(0, made.int64_le(made.len() - 8))
+    match self.is_text ? piece.to_string() : none {
+      some(text) -> self.out.push(text)
+      none -> {
+        if self.is_text {
+          self.raw_out.append(self.out.join("").to_bytes())
+          self.out = []
+          self.is_text = false
+        }
+        self.raw_out.append(piece)
+      }
+    }
+  }
+
+  // Whole rows, as they are; but those with a sign that matters in a cell are
+  // written again, cell by cell.
+  private var fn put_lines(self) {
+    let end = self.format.row_end
+    var rows: List[Int] = []
+    var at = 0
+    for i in 0..self.lines.len() {
+      at += self.lines[i].len()
+      rows.push(at << 20 | self.made_of[i].len())
+      at += end.len()
+    }
+    self.lines.push("")
+    let whole = self.lines.join(end)
+    let odd = signs.odd_rows(whole.to_bytes(), rows, end.len(), self.how[signs.SEPARATOR], self.how[signs.QUOTE])
+
+    // The cells of the odd ones, whose texts have a separator between them.
+    var lines: List[String] = []
+    var ops: List[Int] = []
+    at = 0
+    for r in odd {
+      lines.push(self.lines[r])
+      for c in self.made_of[r] {
+        at += c.len()
+        ops.push(at << 4 | TEXT)
+        at += 1
+      }
+      ops[ops.len() - 1] = ops[ops.len() - 1] | ENDS
+      at += end.len() - 1
+    }
+    let made = signs.written(lines.join(end).to_bytes(), ops, self.how, self.marks, true).to_bytes()
+    let again = made.slice(0, made.int64_le(made.len() - 8)).to_string() ?? ""
+
+    var from = 0
+    var done = 0
+    for i in 0..odd.len() {
+      let start = odd[i] == 0 ? 0 : (rows[odd[i] - 1] >> 20) + end.len()
+      let stop = made.int64_le(made.len() - 16 - i * 8)
+      if start > from {
+        self.add(whole.slice(from, start))
+      }
+      self.add(again.slice(done, stop))
+      from = (rows[odd[i]] >> 20) + end.len()
+      done = stop
+    }
+    self.add(whole.slice(from, whole.len()))
+    self.lines = []
+    self.made_of = []
+  }
+
+  private var fn add(self, text: String) {
+    if self.is_text {
+      self.out.push(text)
+    } else {
+      self.raw_out.append(text.to_bytes())
+    }
+  }
+}
+
+fn writer(f: Format) -> Writer! {
+  let rules = f.rules()
+  let quoting = match f.quoting {
+    WhenNeeded -> signs.WHEN_NEEDED
+    Always -> signs.ALWAYS
+    Texts -> signs.TEXTS
+    Never -> signs.NEVER
+  }
+  let first = f.separator.byte(0)
+  let careful = f.formulas != format.Kept or f.comment != "" or f.empty != "" or f.trim == format.Cells or f.trim == format.All
+  var w = Writer(
+    format: f,
+    how: [first, f.separator.len(), rules.quote, rules.escape, rules.end, quoting, f.codes ? 1 : 0],
+    marks: f.separator + f.row_end,
+    quoteless: not f.codes and (rules.quote < 0 or f.quoting == format.Never),
+    number: in_numbers(first, f.decimal_comma) ? TEXT : PLAIN,
+    careful: careful,
+    simple: not careful and quoting == signs.WHEN_NEEDED and f.separator.len() == 1 and rules.quote >= 0 and rules.end < 0 and not f.blank_lines and not f.codes,
+    width: f.uneven ? -1 : f.width
+  )
+  if f.bom {
+    let mark: List[Byte] = [0xEF, 0xBB, 0xBF]
+    w.out.push(mark.to_bytes().to_string() ?? "")
+  }
+  w
+}
+
+// Whether a sign can be a part of a number.
+private fn in_numbers(c: Int, comma: Bool) -> Bool {
+  c >= 48 and c <= 57 or c == 43 or c == 45 or c == 46 or c == 69 or c == 101 or comma and c == 44
+}

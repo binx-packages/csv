@@ -1,0 +1,203 @@
+import csv.{Column, Row}
+import helping.{why}
+import time
+
+enum Size {
+  Small = "small"
+  Large = "large"
+}
+
+#[Row]
+type Order {
+  id: Int = 0
+  city: String = ""
+
+  #[Column(name: "Total (CAD)", alias: "total")]
+  total: Decimal = 0.0
+  tip: Float = 0.0
+  paid: Bool = false
+  size: Size = "small"
+
+  #[Column(layout: "DD/MM/YYYY")]
+  placed: time.Time = time.Time(0, 0, none)
+  tags: List[String] = []
+
+  #[Column(skip: true)]
+  secret: String = "kept"
+}
+
+let ORDERS = "id,city,Total (CAD),tip,paid,size,placed,tags\n1,Montreal,12.50,1.5,true,large,28/12/2026,\"[\"\"vip\"\"]\"\n2,\"Laval, QC\",7.25,-0.75,false,small,01/02/2026,[]\n"
+
+fn test_there_and_back() -> ! {
+  let orders = Order.from_csv(ORDERS)
+  assert_eq(orders.len(), 2)
+  assert_eq(orders[0].id, 1)
+  assert_eq(orders[0].total, 12.50)
+  assert_eq(orders[0].tip, 1.5)
+  assert(orders[0].paid)
+  assert_eq(orders[0].size, Large)
+  assert_eq(orders[0].placed.iso(), "2026-12-28T00:00:00Z")
+  assert_eq(orders[0].tags, ["vip"])
+  assert_eq(orders[0].secret, "kept")
+  assert_eq(orders[1].city, "Laval, QC")
+  assert_eq(Order.to_csv(orders), ORDERS)
+  assert_eq(Order.csv_names(), ["id", "city", "Total (CAD)", "tip", "paid", "size", "placed", "tags"])
+  assert_eq(Order.from_rows(csv.read(ORDERS)), orders)
+  assert_eq(Order.from_csv(ORDERS.split("\n")[0]).len(), 0)
+  assert_eq(Order.to_csv([]), "{Order.csv_names().join(",")}\n")
+}
+
+fn test_columns_are_found_by_name() -> ! {
+  let text = "tags,total,placed,size,paid,tip,city,id,other\n[],3.00,28/12/2026,small,1,2,Québec,7,x\n"
+  let one = Order.from_csv(text)?[0]
+  assert_eq(one.id, 7)
+  assert_eq(one.city, "Québec")
+  assert_eq(one.total, 3.0)
+  assert_eq(one.tip, 2.0)
+  assert_eq(why(Order.from_csv("id,city\n1,Laval\n")), "csv: Order needs \"Total (CAD)\", \"tip\", \"paid\", \"size\", \"placed\", \"tags\". The file has \"id\", \"city\"")
+}
+
+#[Row]
+type Maybe {
+  id: Int? = none
+  x: Float? = none
+  price: Decimal? = none
+  on: Bool? = none
+  at: time.Time? = none
+
+  #[Column(name: "until", layout: "DD/MM/YYYY")]
+  last: time.Time? = none
+  note: String? = none
+  size: Size? = none
+}
+
+fn test_optional_fields() -> ! {
+  let full = "id,x,price,on,at,until,note,size\n1,1.5,2.50,true,2026-12-28T09:30:00Z,28/12/2026,hello,large\n,,,,,,,\n"
+  let two = Maybe.from_csv(full)
+  assert_eq(two[0].id ?? 0, 1)
+  assert_eq(two[0].x ?? 0.0, 1.5)
+  assert_eq(two[0].price ?? 0.0, 2.50)
+  assert(two[0].on ?? false)
+  assert_eq(two[0].note ?? "", "hello")
+  assert_eq(two[0].size ?? Small, Large)
+  assert_eq(two[1], Maybe())
+  assert_eq(Maybe.to_csv(two), full)
+
+  // A column that isn't there is none too.
+  assert_eq(Maybe.from_csv("id\n4\n")?[0].id ?? 0, 4)
+}
+
+fn test_none_as_a_database_writes_it() -> ! {
+  var f = csv.format("postgres")
+  f.header = true
+  let two = [Maybe(id: 1, note: "a\tb\\N"), Maybe(note: "")]
+  let text = Maybe.to_csv_with(two, f)
+  assert(text.contains("\\N\ta\\tb\\\\N\t\\N\n"))
+  let back = Maybe.from_csv_with(text, f)
+  assert_eq(back, two)
+
+  // In quotes it's a text.
+  let quoted = csv.Format(empty: "NULL")
+  let text2 = Maybe.to_csv_with([Maybe(id: 1, note: "NULL"), Maybe(id: 2)], quoted)
+  assert(text2.contains(",\"NULL\","))
+  let back2 = Maybe.from_csv_with(text2, quoted)
+  assert_eq(back2[0].note ?? "", "NULL")
+  assert_eq(Maybe.from_csv_with("note\nNULU\n", quoted)?[0].note ?? "", "NULU")
+  assert_eq(back2[1].note ?? "no", "no")
+}
+
+#[Row]
+type Loose {
+  #[Column(place: 1)]
+  city: String = "nowhere"
+
+  #[Column(optional: true)]
+  seats: Int = 4
+
+  #[Column(place: 7, optional: true)]
+  far: String = "far"
+}
+
+fn test_places_and_optional_columns() -> ! {
+  assert_eq(Loose.from_csv("a,b\n1,Laval\n"), [Loose("Laval")])
+  assert_eq(Loose.from_csv("seats,b\n,Laval\n9,Gatineau\n"), [Loose("Laval"), Loose("Gatineau", 9)])
+}
+
+#[Row]
+type Pair {
+  name: String = ""
+  count: Int = 0
+}
+
+fn test_a_file_without_names() -> ! {
+  let f = csv.Format(header: false)
+  let pairs = Pair.from_csv_with("latte,2\nbagel,12\n", f)
+  assert_eq(pairs, [Pair("latte", 2), Pair("bagel", 12)])
+  assert_eq(Pair.to_csv_with(pairs, f), "latte,2\nbagel,12\n")
+  assert_eq(Pair.from_csv_with("latte\n", f) catch _ { [] }, [])
+  assert_eq(Pair.to_csv_with(pairs, csv.Format(names: ["what", "how many"])), "what,how many\nlatte,2\nbagel,12\n")
+}
+
+fn test_what_does_not_fit_is_named() {
+  assert_eq(why(Pair.from_csv("name,count\nlatte,2\nbagel,twelve\n")), "line 3, column \"count\": \"twelve\" isn't a whole number")
+  assert_eq(why(Pair.from_csv("name,count\nlatte,\n")), "line 2, column \"count\": it's empty, where a whole number was expected")
+  assert(why(Pair.from_csv("name,count\nlatte,1,2\n")).starts_with("line 2: 3 cells"))
+  assert_eq(why(Pair.from_csv_with("name,count\nlatte\n", csv.Format(uneven: true))), "line 2, column \"count\": it's empty, where a whole number was expected")
+  assert_eq(why(Pair.from_csv("name,name,count\na,b,1\n")), "csv: Pair needs \"name\" (there are several). The file has \"name\", \"name\", \"count\"")
+
+  let head = "id,city,total,tip,paid,size,placed,tags\n"
+  assert_eq(why(Order.from_csv("{head}1,a,x,1,true,small,28/12/2026,[]\n")), "line 2, column \"total\": \"x\" isn't a number")
+  assert_eq(why(Order.from_csv("{head}1,a,1,x,true,small,28/12/2026,[]\n")), "line 2, column \"tip\": \"x\" isn't a number")
+  assert_eq(why(Order.from_csv("{head}1,a,1,1,x,small,28/12/2026,[]\n")), "line 2, column \"paid\": \"x\" isn't true or false")
+  assert(why(Order.from_csv("{head}1,a,1,1,true,huge,28/12/2026,[]\n")).starts_with("line 2, column \"size\": \"huge\""))
+  assert_eq(why(Order.from_csv("{head}1,a,1,1,true,small,2026-12-28,[]\n")), "line 2, column \"placed\": \"2026-12-28\" isn't a date")
+  assert(why(Order.from_csv("{head}1,a,1,1,true,small,28/12/2026,[\n")).starts_with("line 2, column \"tags\""))
+}
+
+fn test_all_that_is_wrong_at_once() -> ! {
+  let text = "name,count\nlatte,2\nbagel,twelve\nx,y,z\nmuffin,3\ntea,\n"
+  let got = Pair.checked_rows(csv.read_with(text, csv.Format(wrong_rows: "skipped")))
+  assert_eq(got.items, [Pair("latte", 2), Pair("muffin", 3)])
+  var said: List[String] = []
+  for p in got.problems {
+    said.push("{p.line}/{p.row}")
+  }
+  assert_eq(said, ["3/2", "4/3", "6/5"])
+
+  let last = Pair.checked_rows(csv.read_with("name,count\na,x\nb\n", csv.Format(wrong_rows: "skipped")))
+  assert_eq(last.problems.len(), 2)
+
+  // Without a wrong row, only cells.
+  assert_eq(Pair.checked_rows(csv.read("name,count\na,b\nc,1\n"))?.problems.len(), 1)
+  assert_eq(Pair.from_csv_with(text, csv.Format(wrong_rows: "skipped")).len(), 2)
+}
+
+fn test_rows_that_are_not_text() -> ! {
+  let data = "name,count\nMontr".to_bytes() + (Bytes.from_list([0xE9]) ?? "".to_bytes()) + "al,2\nLaval,3\n".to_bytes()
+  let rows = csv.read_bytes(data)
+  assert_eq(why(Pair.from_rows(rows)), "line 2, column \"name\": it isn't UTF-8")
+  assert_eq(Pair.from_rows(csv.read_bytes("name,count\nLaval,3\n".to_bytes())), [Pair("Laval", 3)])
+  let short = csv.read_with("name,count\nLaval,3\n", csv.Format(uneven: true, formulas: "marked"))
+  assert_eq(Pair.from_rows(short), [Pair("Laval", 3)])
+}
+
+#[Row]
+type Late {
+  count: Int = 0
+  name: String = ""
+}
+
+fn test_a_text_missing_in_a_short_row() {
+  assert_eq(why(Late.from_csv_with("count,name\n1\n", csv.Format(uneven: true))), "line 2, column \"name\": the row is too short to have it")
+}
+
+fn test_many_rows() -> ! {
+  // More than are read at once.
+  var pairs: List[Pair] = []
+  for i in 0..40_000 {
+    pairs.push(Pair("n{i}", i))
+  }
+  let text = Pair.to_csv(pairs)
+  assert_eq(Pair.from_csv(text), pairs)
+  assert_eq(why(Pair.from_csv("{text}x,y\n")), "line 40002, column \"count\": \"y\" isn't a whole number")
+}

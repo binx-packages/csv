@@ -1,0 +1,310 @@
+/*
+  writing/signs.bx: cells as the bytes of a file. An inner part of the csv
+  package: use `import csv`.
+
+  Like reading/scan.bx, it only calculates, so LLVM compiles it.
+
+  The writer keeps a number for each cell: what kind it is (the lowest 2 bits),
+  the marks below, and above them its value: where a text ends in the bytes of
+  all the texts, or the number itself.
+*/
+
+import math
+import reading.scan.{EACH, HIGH, others}
+
+let KIND = 3
+let TEXT = 0
+let PLAIN = 1 // a text that never needs quotes: the one for `none`, a number
+let WHOLE = 2 // an Int under a hundred million
+let REAL = 3  // a Float, as `parts` gives it
+
+let MUST = 4 // it needs quotes, or an escape, whatever is in it
+let ENDS = 8 // the last cell of its row
+
+// The settings of a writer, in the order of `rules`.
+let SEPARATOR = 0
+let SEPARATOR_SIZE = 1
+let QUOTE = 2
+let ESCAPE = 3
+let END = 4
+let QUOTING = 5 // one of the numbers below
+let CODES = 6
+
+let WHEN_NEEDED = 0
+let ALWAYS = 1
+let TEXTS = 2
+let NEVER = 3
+
+/*
+  The bytes of the cells `ops`, whose texts are in `b`. `marks` is the
+  separator, and the row's end after it. `between`: the texts in `b` have them
+  between them already.
+
+  The list is longer than what was written: its last 8 bytes say how much, and
+  the 8 before those where the first row ends, then the second, backwards.
+*/
+@noinline
+fn written(b: Bytes, ops: List[Int], rules: List[Int], marks: String, between: Bool) -> List[Byte] {
+  // Settings in variables: a list would be looked into for each byte.
+  let sep = rules[SEPARATOR]
+  let sep_size = rules[SEPARATOR_SIZE]
+  let quote = rules[QUOTE]
+  let escape = rules[ESCAPE]
+  let end = rules[END]
+  let quoting = rules[QUOTING]
+  let codes = rules[CODES] != 0
+  let quotes = quote >= 0 and quoting != NEVER and not codes
+
+  // The signs that end a row.
+  let feed = end < 0 ? 10 : end
+  let back = end < 0 ? 13 : end
+
+  // Room for the worst: every byte written with another one before it.
+  var room = b.len() * 2 + ops.len() * (marks.len() + 10) + 8
+  for op in ops {
+    room += op & KIND >= WHOLE ? LONGEST_NUMBER : 0
+  }
+  var out: List[Byte] = List.filled(room, 0)
+  var n = 0
+  var rows = 0
+
+  var a = 0
+  for op in ops {
+    let kind = op & KIND
+    let start = n
+    var quoted = quotes and (op & MUST != 0 or quoting == ALWAYS or quoting == TEXTS and kind == TEXT)
+    if quoted {
+      out[n] = quote
+      n++
+    }
+
+    if kind >= WHOLE {
+      // The digits before the point, and those after it.
+      let given = kind == WHOLE ? op >> 4 : op >> 7
+      if given < 0 {
+        out[n] = 45
+        n++
+      }
+      let number = given < 0 ? -given : given
+      let after = op >> 4 & 7
+      let whole = kind == WHOLE ? number : number / scale(after)
+      var w = digits(whole)
+      var left = 8 - math.trailing_zeros(w | 1 << 56) / 8
+      w = w >> (64 - left * 8)
+      while left > 0 {
+        out[n] = 48 + (w & 15)
+        n++
+        w = w >> 8
+        left--
+      }
+      if kind == REAL {
+        out[n] = 46
+        n++
+        left = after
+        w = digits(number - whole * scale(after)) >> (64 - left * 8)
+        while left > 0 {
+          out[n] = 48 + (w & 15)
+          n++
+          w = w >> 8
+          left--
+        }
+      }
+    } else {
+      let z = op >> 4
+      if codes and kind == TEXT {
+        for i in a..z {
+          let c = b.byte(i)
+          let letter = op & MUST != 0 and (i == a or i == z - 1 and c == 32) ? c : coded(c, sep, quote, escape, end)
+          if letter != 0 {
+            out[n] = escape
+            n++
+          }
+          out[n] = letter != 0 ? letter : c
+          n++
+        }
+      } else {
+        if not quoted {
+          // As it is, and looked at on the way.
+          var odd = 0
+          for i in a..z {
+            let c = b.byte(i)
+            out[n] = c
+            n++
+            odd = odd | (c == sep or c == quote or c == feed or c == back ? 1 : 0)
+          }
+          quoted = quotes and kind == TEXT and odd != 0
+          if quoted {
+            n = start
+            out[n] = quote
+            n++
+          }
+        }
+        if quoted {
+          for i in a..z {
+            let c = b.byte(i)
+            if c == escape or c == quote {
+              out[n] = escape < 0 ? quote : escape
+              n++
+            }
+            out[n] = c
+            n++
+          }
+        }
+      }
+      a = not between ? z : op & ENDS != 0 ? z + marks.len() - sep_size : z + sep_size
+    }
+
+    if quoted {
+      out[n] = quote
+      n++
+    }
+    if op & ENDS != 0 {
+      for i in sep_size..marks.len() {
+        out[n] = marks.byte(i)
+        n++
+      }
+      rows++
+      for i in 0..8 {
+        out[room - 8 - rows * 8 + i] = n >> i * 8 & 255
+      }
+    } else {
+      out[n] = sep
+      n++
+      for i in 1..sep_size {
+        out[n] = marks.byte(i)
+        n++
+      }
+    }
+  }
+
+  for i in 0..8 {
+    out[room - 8 + i] = n >> i * 8 & 255
+  }
+  out
+}
+
+// A sign, the digits, the point and the digits after it, and some more.
+let LONGEST_NUMBER = 24
+
+// Whether a text has a sign that the format can't write without quotes.
+private fn needs(b: Bytes, a: Int, z: Int, sep: Int, quote: Int, end: Int) -> Bool {
+  for i in a..z {
+    let c = b.byte(i)
+    if c == sep or c == quote or c == end or end < 0 and (c == 10 or c == 13) {
+      return true
+    }
+  }
+  false
+}
+
+// The first cell that needs quotes, for a format that has none; -1: no cell.
+fn first_needing(b: Bytes, ops: List[Int], rules: List[Int]) -> Int {
+  var a = 0
+  for k in 0..ops.len() {
+    let op = ops[k]
+    if op & KIND < WHOLE {
+      let z = op >> 4
+      if op & KIND == TEXT and needs(b, a, z, rules[SEPARATOR], rules[QUOTE], rules[END]) {
+        return k
+      }
+      a = z
+    }
+  }
+  -1
+}
+
+// The letter that stands for a sign after a backslash, or the sign itself; 0:
+// it's written as it is.
+private fn coded(c: Int, sep: Int, quote: Int, escape: Int, end: Int) -> Int {
+  if c == 10 {
+    return 110 // n
+  }
+  if c == 13 {
+    return 114 // r
+  }
+  if c == 9 {
+    return 116 // t
+  }
+  if c == 0 {
+    return 48 // 0
+  }
+  c == sep or c == quote or c == escape or c == end ? c : 0
+}
+
+// ================================================================ whole rows
+
+/*
+  Which rows have a cell with a sign that matters: they have more signs than
+  the separators between their cells. `rows` has where each row ends, above
+  the lowest 20 bits, and its number of cells. After a row come the `row_end`
+  bytes of its end.
+*/
+@noinline
+fn odd_rows(b: Bytes, rows: List[Int], row_end: Int, sep: Int, quote: Int) -> List[Int] {
+  let seps = EACH *% sep
+  let quotes = EACH *% quote
+  let feeds = EACH *% 10
+  let returns = EACH *% 13
+  var out: List[Int] = []
+  var i = 0
+  for r in 0..rows.len() {
+    let z = rows[r] >> 20
+    var n = 0
+    while i + 8 <= z {
+      let w = b.int64_le(i)
+      n += math.count_ones(others(w, seps) & others(w, quotes) & others(w, feeds) & others(w, returns) & HIGH ^ HIGH)
+      i += 8
+    }
+    while i < z {
+      let c = b.byte(i)
+      n += c == sep or c == quote or c == 10 or c == 13 ? 1 : 0
+      i++
+    }
+    if n != (rows[r] & 0xF_FFFF) - 1 {
+      out.push(r)
+    }
+    i += row_end
+  }
+  out
+}
+
+// ================================================================ numbers
+
+// The digits of a number from 0 to 99,999,999, in eight bytes: the first digit
+// in the lowest.
+private fn digits(n: Int) -> Int {
+  var w = n / 10000 | (n % 10000) << 32
+  let hundreds = (w * 5243 >> 19) & 0x0000_007F_0000_007F
+  w = hundreds | (w - hundreds * 100) << 16
+  let tens = (w * 103 >> 10) & 0x000F_000F_000F_000F
+  tens | (w - tens * 10) << 8
+}
+
+private fn scale(after: Int) -> Int {
+  after == 1 ? 10 : after == 2 ? 100 : after == 3 ? 1000 : after == 4 ? 10_000 : after == 5 ? 100_000 : 1_000_000
+}
+
+/*
+  A Float as a whole number and how many digits of it come after the point
+  (in the lowest 3 bits), when that is the shortest way to write it. OTHER:
+  it's written another way.
+*/
+fn parts(given: Float) -> Int {
+  let x = given < 0.0 ? -given : given
+  if not (x >= 0.001 and x < 100_000_000.0) {
+    return OTHER
+  }
+  let n = (x * 1_000_000.0 + 0.5).to_int() ?? 0
+  if n.to_float() / 1_000_000.0 != x {
+    return OTHER
+  }
+  var m = n
+  var after = 6
+  while after > 1 and m % 10 == 0 {
+    m = m / 10
+    after--
+  }
+  (given < 0.0 ? -m : m) << 3 | after
+}
+
+let OTHER = 7

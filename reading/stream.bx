@@ -1,0 +1,105 @@
+/*
+  reading/stream.bx: a file read a piece at a time. An inner part of the csv
+  package: use `import csv`.
+*/
+
+import reading.cursor.{Cursor}
+import reading.rows.{Position, Rows}
+
+/*
+  Reads a file of any size with the memory of one piece:
+
+    let file = fs.open("orders.csv")
+    let stream = csv.stream(fn() => file.read_block(262_144))
+
+    while true {
+      match stream.next() {
+        some(rows) -> save(rows)
+        none -> break
+      }
+    }
+
+  It's a handle: copies of it go on from the same place.
+*/
+type Stream {
+  private more: fn() -> Bytes?!
+  private inside: Channel[Cursor]
+
+  // The next rows: those that are whole in the next piece. None at the end.
+  // After a wrong row, or a failure of what gives the pieces, asking again
+  // stops at the same place.
+  fn next(self) -> Rows?! {
+    var c = self.taken()
+    while true {
+      c.step_over()
+      match c.rows {
+        some(rows) -> {
+          self.inside.send(c)
+          return rows
+        }
+        none -> {}
+      }
+      match c.wrong {
+        some(p) -> {
+          c.wrong = none
+          self.inside.send(c)
+          return Invalid(p.text(), p.fields())
+        }
+        none -> {}
+      }
+      if c.done() {
+        self.inside.send(c)
+        return none
+      }
+      if c.left() > c.format.largest_row {
+        let p = c.position()
+        self.inside.send(c)
+        return Invalid("line {p.line}: a row of more than {c.format.largest_row} bytes. csv.Format(largest_row: ...) allows more", {"line": "{p.line}"})
+      }
+
+      // Nothing was whole: twice as much data before it looks again, or a long
+      // row that comes in small pieces would be read over and over.
+      let wanted = c.left()
+      var got = 0
+      var parts: List[Byte] = []
+      while not c.last and (got == 0 or got < wanted) {
+        let piece = self.more() catch e {
+          c.feed(parts.to_bytes())
+          self.inside.send(c)
+          return e
+        }
+        match piece {
+          some(b) -> {
+            if got == 0 and b.len() >= wanted and b.len() > 0 {
+              c.feed(b)
+            } else {
+              parts.append(b)
+            }
+            got += b.len()
+          }
+          none -> c.last = true
+        }
+      }
+      if parts.len() > 0 {
+        c.feed(parts.to_bytes())
+      }
+    }
+  }
+
+  // Where the next row starts: keep it, and `csv.resume` goes on from there.
+  fn position(self) -> Position {
+    let c = self.taken()
+    self.inside.send(c)
+    c.position()
+  }
+
+  private fn taken(self) -> Cursor {
+    self.inside.receive() ?? panic("csv: this stream was closed")
+  }
+}
+
+fn stream(more: fn() -> Bytes?!, c: Cursor) -> Stream {
+  let inside: Channel[Cursor] = channel(1)
+  inside.send(c)
+  Stream(more, inside)
+}

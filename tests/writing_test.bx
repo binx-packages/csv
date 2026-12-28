@@ -1,0 +1,230 @@
+import csv
+import helping.{bytes, why}
+import math
+import time
+
+fn test_texts_in_quotes() -> ! {
+  assert_eq(csv.write([["a", "b"], ["1,2", "x\"y"], ["", "z"], ["two\nlines", "back\r"], [" ", "é#"]]), "a,b\n\"1,2\",\"x\"\"y\"\n,z\n\"two\nlines\",\"back\r\"\n ,é#\n")
+  assert_eq(csv.write([["a"], [""], ["b,"]]), "a\n\"\"\n\"b,\"\n")
+  assert_eq(csv.write([]), "")
+  assert_eq(csv.write_with([["a"], [""]], csv.Format(blank_lines: true)), "a\n\n")
+}
+
+fn test_a_cell_at_a_time() -> ! {
+  var w = csv.writer()
+  w.row(["city", "seats", "price", "x", "on", "at", "note"])
+  w.text("Montreal, QC")
+  w.int(-42)
+  w.decimal(12.50)
+  w.float(0.1)
+  w.bool(true)
+  w.time(time.parse("2026-12-28T09:30:00Z"))
+  w.nothing()
+  w.end_row()
+  w.row(["a", "b", "c", "d", "e", "f", "g"])
+  assert_eq(w.len(), 3)
+  assert_eq(w.text_so_far(), "city,seats,price,x,on,at,note\n\"Montreal, QC\",-42,12.50,0.1,true,2026-12-28T09:30:00Z,\na,b,c,d,e,f,g\n")
+  assert_eq(w.bytes()?.len(), w.text_so_far()?.len())
+
+  // In pieces, for a big file.
+  w.clear()
+  w.row(["1", "2", "3", "4", "5", "6", "7"])
+  assert_eq(w.text_so_far(), "1,2,3,4,5,6,7\n")
+  assert_eq(w.len(), 4)
+}
+
+fn made(f: csv.Format) -> String! {
+  var w = csv.writer_with(f)
+  w.text("a")
+  w.int(5)
+  w.nothing()
+  w.float(-1.5)
+  w.end_row()
+  w.text_so_far()
+}
+
+fn test_quoting() -> ! {
+  assert_eq(made(csv.Format()), "a,5,,-1.5\n")
+  assert_eq(made(csv.Format(quoting: "always")), "\"a\",\"5\",\"\",\"-1.5\"\n")
+  assert_eq(made(csv.Format(quoting: "texts")), "\"a\",5,,-1.5\n")
+  assert_eq(made(csv.Format(quoting: "never")), "a,5,,-1.5\n")
+  assert_eq(made(csv.Format(separator: ";", decimal_comma: true, row_end: "\r\n")), "a;5;;-1,5\r\n")
+  assert_eq(made(csv.Format(decimal_comma: true)), "a,5,,\"-1,5\"\n")
+  assert_eq(made(csv.Format(separator: "5", quoting: "texts")), "\"a\"5\"5\"55\"-1.5\"\n")
+  assert_eq(made(csv.Format(separator: "::", quote: "'")), "a::5::::-1.5\n")
+  assert_eq(made(csv.format("mysql")), "a\t5\t\\N\t-1.5\n")
+}
+
+fn test_escapes() -> ! {
+  let f = csv.Format(doubled: false, escape: "\\")
+  assert_eq(csv.write_with([["say \"hi\"", "C:\\", "\"\\"]], f), "\"say \\\"hi\\\"\",C:\\,\"\\\"\\\\\"\n")
+  assert_eq(csv.write_with([["a\tb\n\r\0\\", "\\N"]], csv.format("postgres")), "a\\tb\\n\\r\\0\\\\\t\\\\N\n")
+
+  // Rows of plain texts are written whole, but not when signs have codes.
+  assert_eq(csv.write_with([["a", "b\\c"]], csv.Format(escape: "\\", codes: true)), "a,b\\\\c\n")
+
+  let comma = csv.Format(quote: "", escape: "\\", codes: true, separator: ",", comment: "#")
+  let text = csv.write_with([["#a", "b,c"], ["", "#"]], comma)
+  assert_eq(text, "\\#a,b\\,c\n,#\n")
+  assert_eq(csv.lists_with(text, comma), [["#a", "b,c"], ["", "#"]])
+}
+
+fn test_what_would_be_read_otherwise() -> ! {
+  assert_eq(csv.write_with([["#a", "#"], ["b", ""]], csv.Format(comment: "#")), "\"#a\",#\nb,\n")
+  assert_eq(csv.write_with([[" a", "b"]], csv.Format(trim: "all")), "\" a\",b\n")
+  assert_eq(csv.write_with([["NULL", ""]], csv.Format(empty: "NULL")), "\"NULL\",\n")
+}
+
+fn test_formulas() -> ! {
+  let bad = [["=1+1", "+3", "-x", "@sum", "\tx", "-5", "+5.5", "ok=1", ""]]
+  let marked = csv.write_with(bad, csv.Format(formulas: "marked"))
+  assert_eq(marked, "'=1+1,+3,'-x,'@sum,'\tx,-5,+5.5,ok=1,\n")
+  assert_eq(csv.lists_with(marked, csv.Format(formulas: "marked")), bad)
+
+  // A text that looks as if it had been marked keeps its sign.
+  let sly = [["'=1", "''=1", "'", "'a", ""]]
+  assert_eq(csv.lists_with(csv.write_with(sly, csv.Format(formulas: "marked")), csv.Format(formulas: "marked")), sly)
+  let signs = [["+1e5", "-1.5E-3", "-1e", "+", "-1.2.3", "-1,5", "＝1", "＋1", "é", "\n1"]]
+  assert_eq(csv.write_with(signs, csv.Format(separator: ";", formulas: "marked")), "+1e5;-1.5E-3;'-1e;'+;'-1.2.3;-1,5;'＝1;'＋1;é;\"'\n1\"\n")
+  assert_eq(csv.write(bad), "=1+1,+3,-x,@sum,\tx,-5,+5.5,ok=1,\n")
+  assert_eq(why(csv.write_with(bad, csv.Format(formulas: "forbidden"))), "csv: row 1: \"=1+1\" is a formula for a spreadsheet")
+  assert_eq(csv.write_with([["5", "a"]], csv.Format(formulas: "forbidden")), "5,a\n")
+}
+
+fn test_the_byte_order_mark() -> ! {
+  let data = csv.write_with([["é"]], csv.Format(bom: true)).to_bytes()
+  assert_eq(data.hex(), "efbbbfc3a90a")
+}
+
+fn test_what_cannot_be_written() -> ! {
+  assert_eq(why(csv.write([["a", "b"], ["c"]])), "csv: row 2: 1 cells, where there should be 2. csv.Format(uneven: true) writes such rows")
+  assert_eq(why(csv.write([["a", "b"], ["c", "d", "e"]])), "csv: row 2: 3 cells, where there should be 2. csv.Format(uneven: true) writes such rows")
+  assert_eq(csv.write_with([["a", "b"], ["c"], ["d", "e", "f"]], csv.Format(uneven: true)), "a,b\nc\nd,e,f\n")
+  assert_eq(why(csv.write([["a"], []])), "csv: row 2: a row without cells")
+  assert_eq(why(csv.write_with([["a"]], csv.Format(width: 2))), "csv: row 1: 1 cells, where there should be 2. csv.Format(uneven: true) writes such rows")
+
+  let plain = csv.Format(quoting: "never")
+  assert(why(csv.write_with([["a,b", "c"]], plain)).contains("the format has no quotes"))
+  assert(why(csv.write_with([["a\n", "c"]], csv.Format(quote: ""))).contains("the format has no quotes"))
+  assert_eq(csv.write_with([["ab", "c"]], plain), "ab,c\n")
+  assert_eq(why(csv.write_with([[""]], plain)), "csv: row 1: one empty cell, and the format has no quotes")
+  assert_eq(why(csv.write_with([["#"]], csv.Format(quote: "", comment: "#"))), "csv: row 1: a cell that starts as a comment, and the format has no quotes")
+
+  var w = csv.writer()
+  w.text("a")
+  assert_eq(why(w.text_so_far()), "csv: row 1: the last row has no end: end_row() is missing")
+}
+
+fn test_one_empty_cell_after_numbers() -> ! {
+  var w = csv.writer()
+  w.int(1)
+  w.end_row()
+  w.text("")
+  w.end_row()
+  w.int(2)
+  w.end_row()
+  w.text("")
+  w.end_row()
+  assert_eq(w.text_so_far(), "1\n\"\"\n2\n\"\"\n")
+}
+
+fn test_bytes_that_are_not_utf8() -> ! {
+  var w = csv.writer()
+  w.row(["a", "b"])
+  w.raw(bytes([0xE9]))
+  w.raw("x,y".to_bytes())
+  w.end_row()
+  assert_eq(w.bytes()?.hex(), "612c620ae92c22782c79220a")
+  assert(why(w.text_so_far()).contains("isn't UTF-8"))
+
+  // And rows of texts after them.
+  for i in 0..2 {
+    w.clear()
+    w.raw(bytes([0xE9]))
+    w.text("b")
+    w.end_row()
+  }
+  assert_eq(w.bytes()?.hex(), "e92c620a")
+}
+
+fn test_many_rows_after_bytes() -> ! {
+  var w = csv.writer()
+  for i in 0..3000 {
+    w.raw(bytes([0xE9]))
+    w.int(i)
+    w.end_row()
+  }
+  for i in 0..3000 {
+    w.row(["a", "b"])
+  }
+  let rows = csv.read_bytes_with(w.bytes(), csv.Format(header: false))
+  assert_eq(rows.len(), 6000)
+  assert_eq(rows.row(2999).cell(1), "2999")
+  assert_eq(rows.row(5999).cell(1), "b")
+}
+
+fn test_numbers() -> ! {
+  // Every way a number is written, against BinX's own text for it.
+  var w = csv.writer()
+  var expected = ""
+  let ints = [0, 1, 9, 10, 99, 100, 999, 1000, 12345, 123456, 1234567, 12345678, 99999999, 100000000, -1, -99999999, -100000000, 9223372036854775807, -9223372036854775807 - 1]
+  for n in ints {
+    w.int(n)
+    w.end_row()
+    expected = "{expected}{n}\n"
+  }
+  let floats = [0.0, -0.0, 0.1, 0.001, 0.0001, 1.0, 1.5, -2.25, 100.0, 45.12345, -73.654321, 0.1234567, 99999999.0, 99999999.999999, 100000000.0, 1e21, 1e-7, 1.0 / 3.0]
+  for x in floats {
+    w.float(x)
+    w.end_row()
+    expected = "{expected}{x}\n"
+  }
+  assert_eq(w.text_so_far(), expected)
+}
+
+fn test_random_numbers() -> ! {
+  var w = csv.writer()
+  var lines: List[String] = []
+  for i in 0..20_000 {
+    let n = math.random_int(-200_000_000, 200_000_000)
+    let scale = [1.0, 10.0, 100.0, 1000.0, 10000.0, 1000000.0, 10000000.0][math.random_int(0, 6)]
+    let x = n.to_float() / scale
+    w.int(n)
+    w.float(x)
+    w.end_row()
+    lines.push("{n},{x}")
+  }
+  let text = "{lines.join("\n")}\n"
+  assert_eq(w.text_so_far(), text)
+
+  // And read back the same.
+  let rows = csv.read_with(text, csv.Format(header: false, names: ["n", "x"]))
+  let ns = rows.ints("n")
+  let xs = rows.floats("x")
+  for i in 0..rows.len() {
+    assert_eq("{ns[i]},{xs[i]}", lines[i])
+  }
+}
+
+fn wrong(f: csv.Format) -> String {
+  why(csv.write_with([], f))
+}
+
+fn test_formats_that_make_no_sense() {
+  assert_eq(wrong(csv.Format(separator: "")), "csv.Format: separator has 1 to 8 bytes")
+  assert_eq(wrong(csv.Format(separator: "123456789")), "csv.Format: separator has 1 to 8 bytes")
+  assert_eq(wrong(csv.Format(separator: "\n")), "csv.Format: separator has a line end, the quote or the escape in it")
+  assert_eq(wrong(csv.Format(separator: "\"")), "csv.Format: separator has a line end, the quote or the escape in it")
+  assert_eq(wrong(csv.Format(comment: "123456789")), "csv.Format: comment has up to 8 bytes")
+  assert_eq(wrong(csv.Format(comment: "#\r")), "csv.Format: comment has a line end, the quote or the escape in it")
+  assert_eq(wrong(csv.Format(comment: ",,")), "csv.Format: comment starts with the separator")
+  assert_eq(wrong(csv.Format(quote: "''")), "csv.Format: quote is one ASCII sign, not \"''\"")
+  assert_eq(wrong(csv.Format(escape: "é")), "csv.Format: escape is one ASCII sign, not \"é\"")
+  assert_eq(wrong(csv.Format(row_end: "")), "csv.Format: row_end is empty")
+  assert_eq(wrong(csv.Format(row_end: "\"")), "csv.Format: row_end is the quote or the escape")
+  assert_eq(wrong(csv.Format(codes: true)), "csv.Format: codes needs an escape")
+  assert(wrong(csv.Format(codes: true, escape: "\\", separator: "n")).contains("letters and digits"))
+  assert(wrong(csv.Format(codes: true, escape: "\\", comment: "0")).contains("letters and digits"))
+  assert_eq(wrong(csv.Format(formulas: "marked", formula_mark: "")), "csv.Format: formula_mark is empty")
+  assert_eq(wrong(csv.Format(width: -1)), "csv.Format: width, skip_lines or largest_row is too small")
+}

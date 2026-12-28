@@ -1,0 +1,459 @@
+/*
+  csv: reads and writes files of rows, like the ones spreadsheets and banks
+  give, for BinX.
+
+    import csv
+
+    let rows = csv.read(text)
+    for row in rows.all() {
+      print("{row.text("city")}: {row.decimal("total")}")
+    }
+
+  A row can fill a type of yours, and a list of them can be written:
+
+    import csv.{Column, Row}
+
+    #[Row]
+    type Order {
+      id: Int = 0
+      city: String = ""
+
+      #[Column(name: "Total (CAD)")]
+      total: Decimal = 0.0
+    }
+
+    let orders = Order.from_csv(text)
+    let text = Order.to_csv(orders)
+
+  In this file:
+    reading    read, read_bytes, stream, resume, guess
+    writing    write, writer
+    marks      #[Row] and #[Column], and what they add to a type
+
+  The rest is in formats/ (how a file is written), reading/ and writing/.
+*/
+
+import json
+import reading.cursor.{ALL, Cursor, cursor}
+
+export formats.format.{Format, Formulas, Kind, Quoting, Trim, WrongRows, format}
+export reading.fill.{Checked}
+export reading.guess.{guess, guess_bytes}
+export reading.rows.{Position, Record, Rows}
+export reading.stream.{Stream}
+export reading.values.{Problem}
+export writing.writer.{Writer}
+
+// ================================================================ reading
+
+// The rows of a text, up to 512 MB. Its first row has the names of the
+// columns.
+fn read(text: String) -> Rows! {
+  read_with(text, Format())
+}
+
+fn read_with(text: String, f: Format) -> Rows! {
+  whole(of_text(text, f))
+}
+
+// The same for bytes, which may not be UTF-8: `row.bytes("city")` gives a cell
+// as it is, and `row.text("city")` fails when it isn't.
+fn read_bytes(data: Bytes) -> Rows! {
+  read_bytes_with(data, Format())
+}
+
+fn read_bytes_with(data: Bytes, f: Format) -> Rows! {
+  whole(of_bytes(data, f))
+}
+
+// Every row as a list of its cells, the first one too: what `write` takes.
+fn lists(text: String) -> List[List[String]]! {
+  lists_with(text, Format())
+}
+
+fn lists_with(text: String, f: Format) -> List[List[String]]! {
+  var all = f
+  all.header = false
+  var c = of_text(text, all)
+  var out: List[List[String]] = []
+  while not c.done() {
+    c.step(fill.WINDOW)
+    match c.wrong {
+      some(p) -> return Invalid(p.text(), p.fields())
+      none -> {}
+    }
+    match c.rows {
+      some(rows) -> {
+        for row in rows.lists() {
+          out.push(row)
+        }
+      }
+      none -> {}
+    }
+  }
+  out
+}
+
+/*
+  A file of any size, a piece at a time: `more` gives the next bytes, and none
+  at the end.
+
+    let file = fs.open("orders.csv")
+    let stream = csv.stream(fn() => file.read_block(262_144))
+*/
+fn stream(more: fn() -> Bytes?!) -> Stream! {
+  stream_with(more, Format())
+}
+
+fn stream_with(more: fn() -> Bytes?!, f: Format) -> Stream! {
+  stream.stream(more, cursor(f, Position()))
+}
+
+// Goes on from a `position()` of an earlier reading. `more` gives the bytes
+// from `from.byte` on: `file.seek(from.byte)` first.
+fn resume(more: fn() -> Bytes?!, f: Format, from: Position) -> Stream! {
+  stream.stream(more, cursor(f, from))
+}
+
+private fn of_text(text: String, f: Format) -> Cursor! {
+  var c = cursor(f, Position())
+  c.data = text.to_bytes()
+  c.text = text
+  c.is_text = true
+  c.last = true
+  c
+}
+
+private fn of_bytes(data: Bytes, f: Format) -> Cursor! {
+  var c = cursor(f, Position())
+  c.data = data
+  c.last = true
+  match data.to_string() {
+    some(text) -> {
+      c.text = text
+      c.is_text = true
+    }
+    none -> {}
+  }
+  c
+}
+
+// All the rows that a cursor finds.
+private fn whole(given: Cursor) -> Rows! {
+  var c = given
+  c.step_over()
+  let rows = c.rows
+  if not c.done() {
+    // What stopped it, if it wasn't told yet.
+    c.step(ALL)
+  }
+  match c.wrong {
+    some(p) -> return Invalid(p.text(), p.fields())
+    none -> {}
+  }
+  rows ?? c.no_rows()
+}
+
+// ================================================================ writing
+
+// Rows as text, the first one with the names of the columns.
+fn write(rows: List[List[String]]) -> String! {
+  write_with(rows, Format())
+}
+
+fn write_with(rows: List[List[String]], f: Format) -> String! {
+  var w = writer.writer(f)
+  for row in rows {
+    w.row(row)
+  }
+  w.text_so_far()
+}
+
+// Writes a file a row or a cell at a time: see Writer.
+fn writer() -> Writer! {
+  writer.writer(Format())
+}
+
+fn writer_with(f: Format) -> Writer! {
+  writer.writer(f)
+}
+
+// JSON for a cell: a text in it is written without its quotes.
+private fn from_json(text: String) -> String {
+  let plain: String? = json.decode(text)
+  plain ?? text
+}
+
+// ================================================================ marks
+
+/*
+  A type that a row fills:
+
+    #[Row]
+    type Order {
+      id: Int = 0
+      city: String = ""
+      paid: Bool = false
+      note: String? = none
+    }
+
+  A field takes the column with its name, whatever their order. Every field
+  needs a default value, which BinX asks for; it's used only where a Column is
+  `optional`. A column that isn't there, or a cell that isn't what the field
+  is, is a failure that says where.
+
+  Fields are String, Int, Float, Decimal, Bool, time.Time, an enum, or any of
+  them with `?`, which is none for an empty cell. Any other type is read from
+  JSON in the cell, and written so.
+*/
+#[Mark]
+type Row {
+}
+
+// How one field is read and written.
+#[Mark]
+type Column {
+  // The column's name in the file; "": the field's own.
+  name: String = ""
+
+  // Another name that is read too, an old one for example; "": none.
+  alias: String = ""
+
+  // Which column it is, from 0, whatever its name; -1: by its name, or by its
+  // order in a file without names.
+  place: Int = -1
+
+  // Not read, not written.
+  skip: Bool = false
+
+  // Without the column, or with an empty cell, the field keeps its default.
+  optional: Bool = false
+
+  // How a time.Time is written, as "DD/MM/YYYY"; "": as the format says.
+  layout: String = ""
+}
+
+extend #[Row] {
+  // Every row of a text as a value of this type. Invalid, with the line and
+  // the column, at the first cell that doesn't fit.
+  fn from_csv(text: String) -> List[Self]! {
+    Self.from_csv_with(text, Format())
+  }
+
+  fn from_csv_with(text: String, f: Format) -> List[Self]! {
+    Self.csv_all(of_text(text, f))
+  }
+
+  // The same for rows that were read already, as the ones a stream gives.
+  fn from_rows(rows: Rows) -> List[Self]! {
+    let got = Self.csv_filled(rows)
+    if rows.format().wrong_rows == format.Refused {
+      fill.refuse_first(got.problems)
+    }
+    got.items
+  }
+
+  // The rows that fit, and what is wrong with each of the others.
+  fn checked_rows(rows: Rows) -> Checked[Self]! {
+    let got = Self.csv_filled(rows)
+    Checked(got.items, fill.in_order(rows.problems, got.problems))
+  }
+
+  // The values as text, after a first row with the names of the columns.
+  fn to_csv(items: List[Self]) -> String! {
+    Self.to_csv_with(items, Format())
+  }
+
+  fn to_csv_with(items: List[Self], f: Format) -> String! {
+    var w = writer.writer(f)
+    if f.header {
+      w.row(f.names ?: Self.csv_names())
+    }
+    for item in items {
+      w = item.csv_into(w)
+    }
+    w.text_so_far()
+  }
+
+  // The names of the columns, for a Writer's first row.
+  fn csv_names() -> List[String] {
+    var out: List[String] = []
+    for f in Self.fields {
+      if not f.has(Column) {
+        out.push(f.name)
+      } else if not f.get(Column).skip {
+        out.push(f.get(Column).name ?: f.name)
+      }
+    }
+    out
+  }
+
+  // Adds the value as a row: `w = order.csv_into(w)`.
+  fn csv_into(self, w: Writer) -> Writer {
+    var out = w
+    for f in Self.fields {
+      if not f.has(Column) or not f.get(Column).skip {
+        if f.type == "String" {
+          out.text(f.value)
+        } else if f.type == "Int" {
+          out.int(f.value)
+        } else if f.type == "Float" {
+          out.float(f.value)
+        } else if f.type == "Decimal" {
+          out.decimal(f.value)
+        } else if f.type == "Bool" {
+          out.bool(f.value)
+        } else if f.type == "time.Time" {
+          if f.has(Column) and f.get(Column).layout != "" {
+            out.time_as(f.value, f.get(Column).layout)
+          } else {
+            out.time(f.value)
+          }
+        } else if f.optional {
+          match f.value {
+            none -> out.nothing()
+            some(v) -> {
+              if f.type == "String?" {
+                out.text(v)
+              } else if f.type == "Int?" {
+                out.int(v)
+              } else if f.type == "Float?" {
+                out.float(v)
+              } else if f.type == "Decimal?" {
+                out.decimal(v)
+              } else if f.type == "Bool?" {
+                out.bool(v)
+              } else if f.type == "time.Time?" {
+                if f.has(Column) and f.get(Column).layout != "" {
+                  out.time_as(v, f.get(Column).layout)
+                } else {
+                  out.time(v)
+                }
+              } else {
+                out.text(from_json(json.encode_with_secrets(v)))
+              }
+            }
+          }
+        } else {
+          out.text(from_json(json.encode_with_secrets(f.value)))
+        }
+      }
+    }
+    out.end_row()
+    out
+  }
+
+  // Rows a window at a time, so that where the cells are stays in the cache.
+  private fn csv_all(given: Cursor) -> List[Self]! {
+    var c = given
+    var all: List[Self] = []
+    while not c.done() {
+      c.step(fill.WINDOW)
+      match c.wrong {
+        some(p) -> return Invalid(p.text(), p.fields())
+        none -> {}
+      }
+      match c.rows {
+        some(rows) -> {
+          for one in Self.from_rows(rows) {
+            all.push(one)
+          }
+        }
+        none -> {}
+      }
+    }
+    all
+  }
+
+  // The rows that fit, and the cells that don't.
+  private fn csv_filled(rows: Rows) -> Checked[Self]! {
+    let t = Self.csv_filler(rows)
+    var made: List[Self] = []
+    for r in 0..rows.len() {
+      var one = Self()
+      one.csv_fill(t, r)
+      made.push(one)
+    }
+    let wrong = fill.faults(t)
+    if wrong.rows.len() == 0 {
+      return Checked(made, [])
+    }
+
+    // Leaves out the rows with a problem.
+    var good: List[Self] = []
+    var next = 0
+    for r in 0..made.len() {
+      if next < wrong.rows.len() and wrong.rows[next] == r {
+        next++
+      } else {
+        good.push(made[r])
+      }
+    }
+    Checked(good, wrong.problems)
+  }
+
+  // Which column is for which field. Invalid when one has none.
+  private fn csv_filler(rows: Rows) -> fill.Filler! {
+    var t = fill.filler(rows)
+    let named = rows.names().len() > 0
+    for f in Self.fields {
+      if not f.has(Column) {
+        t.column(named ? -1 : t.places.len(), f.name, "", not f.optional, f.type)
+      } else if not f.get(Column).skip {
+        let place = f.get(Column).place >= 0 or named ? f.get(Column).place : t.places.len()
+        t.column(place, f.get(Column).name ?: f.name, f.get(Column).alias, not f.optional and not f.get(Column).optional, f.type)
+      }
+    }
+    if t.missing.len() > 0 {
+      return Invalid("csv: {Self.type_name} needs {t.missing.join(", ")}. The file has {fill.columns_of(rows)}")
+    }
+    t.start()
+    t
+  }
+
+  private var fn csv_fill(self, t: fill.Filler, row: Int) {
+    var k = -1
+    for f in Self.fields {
+      if not f.has(Column) or not f.get(Column).skip {
+        k++
+        if t.has(k) {
+          if f.optional {
+            if t.nothing(k, row, f.type == "String?") {
+              f.value = none
+            } else if f.type == "String?" {
+              f.value = t.string(k, row)
+            } else if f.type == "Int?" {
+              f.value = t.int(k, row)
+            } else if f.type == "Float?" {
+              f.value = t.float(k, row)
+            } else if f.type == "Decimal?" {
+              f.value = t.decimal(k, row)
+            } else if f.type == "Bool?" {
+              f.value = t.bool(k, row)
+            } else if f.type == "time.Time?" {
+              f.value = t.moment(k, row, f.has(Column) ? f.get(Column).layout : "")
+            } else {
+              f.value = t.maybe(k, row, f.value)
+            }
+          } else if f.has(Column) and f.get(Column).optional and t.nothing(k, row, false) {
+            // The field keeps its default.
+          } else if f.type == "String" {
+            f.value = t.string(k, row)
+          } else if f.type == "Int" {
+            f.value = t.int(k, row)
+          } else if f.type == "Float" {
+            f.value = t.float(k, row)
+          } else if f.type == "Decimal" {
+            f.value = t.decimal(k, row)
+          } else if f.type == "Bool" {
+            f.value = t.bool(k, row)
+          } else if f.type == "time.Time" {
+            f.value = t.moment(k, row, f.has(Column) ? f.get(Column).layout : "")
+          } else {
+            f.value = t.other(k, row, f.value)
+          }
+        }
+      }
+    }
+  }
+}

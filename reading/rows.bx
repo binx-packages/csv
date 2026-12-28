@@ -1,0 +1,526 @@
+/*
+  reading/rows.bx: the rows that were read, and one of them. An inner part of
+  the csv package: use `import csv`.
+
+  Rows keeps the file's bytes as they are, and where each cell is. A cell
+  becomes a text, a number or a date when somebody asks for it.
+*/
+
+import formats.format.{Format, Rules}
+import reading.cells
+import reading.scan.{CELLS, DIRTY, HEAD, QUOTED, end_of, start_of}
+import reading.values.{Problem, listed, shown}
+import time
+
+/*
+  Where a row starts, so that reading can go on from there another day:
+  `byte` from 0, `line` from 1, and the `rows` that came before it. `names` are
+  the file's columns. It can be kept as JSON.
+*/
+type Position {
+  byte: Int = 0
+  line: Int = 1
+  rows: Int = 0
+  names: List[String] = []
+}
+
+// What Rows is made of. Only reading/cursor.bx makes one.
+type Found {
+  data: Bytes
+  text: String      // the same data; "" when it isn't UTF-8
+  is_text: Bool
+  plain: Bool       // a cell that isn't DIRTY is its text as it is
+  cells: List[Int]
+  first: Int        // where the first row's cells are in `cells`
+  width: Int        // the cells of a row; -1: `starts` says it
+  starts: List[Int] // where each row's cells are, and the end of the last
+  count: Int
+  format: Format
+  rules: Rules
+  names: List[String]
+  keys: List[String] // the names, as they are looked for
+  from: Int          // a place in `data`,
+  byte: Int          // where it is in the file,
+  line: Int          // and in which line
+  before: Int        // rows of the file before the first of these
+}
+
+// Rows of a file: all of them, or those of one piece.
+type Rows {
+  private found: Found
+
+  // Rows left out, with Format(wrong_rows: "skipped").
+  problems: List[Problem]
+
+  // How many there are. The header isn't one.
+  fn len(self) -> Int {
+    self.found.count
+  }
+
+  // The names of the columns.
+  fn names(self) -> List[String] {
+    self.found.names
+  }
+
+  // How the file is written.
+  fn format(self) -> Format {
+    self.found.format
+  }
+
+  // One row, from 0.
+  fn row(self, i: Int) -> Record {
+    let at = i >= 0 and i < self.found.count ? i : panic("csv: row {i} of {self.found.count}")
+    Record(self, at, first_of(self, at), width_of(self, at))
+  }
+
+  // Every row, for a `for`.
+  fn all(self) -> List[Record] {
+    var out: List[Record] = []
+    for i in 0..self.found.count {
+      out.push(Record(self, i, first_of(self, i), width_of(self, i)))
+    }
+    out
+  }
+
+  // Every cell of every row, as lists.
+  fn lists(self) -> List[List[String]]! {
+    var out: List[List[String]] = []
+    for i in 0..self.found.count {
+      out.push(cells_of(self, i))
+    }
+    out
+  }
+
+  // Which column has this name, from 0: NotFound when none has, Conflict when
+  // several do.
+  fn place(self, name: String) -> Int! {
+    let at = place_of(self, name)
+    if at == SEVERAL {
+      return Conflict(why_not(self, name, at))
+    }
+    if at < 0 {
+      return NotFound(why_not(self, name, at))
+    }
+    at
+  }
+
+  // ================================================================ whole columns
+
+  // Every cell of a column, from the first row to the last.
+  fn texts(self, name: String) -> List[String]! {
+    let place = self.place(name)
+    var out: List[String] = []
+    for i in 0..self.found.count {
+      out.push(text_at(self, i, place))
+    }
+    out
+  }
+
+  fn ints(self, name: String) -> List[Int]! {
+    let place = self.place(name)
+    var out = filled(self, [place << 2 | cells.WHOLE])
+    let odd = cells.first_odd(out)
+    if odd >= 0 {
+      for i in odd..self.found.count {
+        out[i] = int_at(self, i, place)
+      }
+    }
+    out
+  }
+
+  fn floats(self, name: String) -> List[Float]! {
+    let place = self.place(name)
+    let bits = filled(self, [place << 2 | cells.REAL])
+    let odd = cells.first_odd(bits)
+    var out = cells.floats_of(bits)
+    if odd >= 0 {
+      for i in odd..self.found.count {
+        out[i] = float_at(self, i, place)
+      }
+    }
+    out
+  }
+
+  fn decimals(self, name: String) -> List[Decimal]! {
+    let place = self.place(name)
+    var out: List[Decimal] = []
+    for i in 0..self.found.count {
+      out.push(decimal_at(self, i, place))
+    }
+    out
+  }
+}
+
+// ================================================================ for the package
+
+// The rows that come after others in the same data, all together.
+fn joined(all: List[Rows]) -> Rows {
+  if all.len() == 1 {
+    return all[0]
+  }
+  var out = all[0].found
+  var problems: List[Problem] = []
+  var cells: List[Int] = List.filled(HEAD, 0)
+  var starts: List[Int] = []
+  out.count = 0
+  for rows in all {
+    let f = rows.found
+    for i in 0..f.starts.len() - 1 {
+      starts.push(f.starts[i] - HEAD + cells.len())
+    }
+    for i in HEAD..f.cells[CELLS] {
+      cells.push(f.cells[i])
+    }
+    for p in rows.problems {
+      problems.push(p)
+    }
+    out.count += f.count
+    out.width = f.width
+
+    // The last ones know the most of the data.
+    out.text = f.text
+    out.is_text = f.is_text
+    out.plain = f.plain
+  }
+  starts.push(cells.len())
+  out.cells = cells
+  out.starts = starts
+  Rows(out, problems)
+}
+
+fn made(found: Found, problems: List[Problem]) -> Rows {
+  Rows(found, problems)
+}
+
+let NONE = -1
+let SEVERAL = -2
+
+// The place of the column with this name, or NONE, or SEVERAL.
+fn place_of(rows: Rows, name: String) -> Int {
+  let wanted = rows.found.format.loose_names ? values.loose(name) : name
+  var at = NONE
+  for i in 0..rows.found.keys.len() {
+    if rows.found.keys[i] == wanted {
+      if at >= 0 {
+        return SEVERAL
+      }
+      at = i
+    }
+  }
+  at
+}
+
+fn why_not(rows: Rows, name: String, at: Int) -> String {
+  at == SEVERAL ? "several columns are called {shown(name)}: ask for one by its place" : "no column {shown(name)}. The file has {listed(rows.names())}"
+}
+
+// See reading/cells.bx.
+fn filled(rows: Rows, wanted: List[Int]) -> List[Int] {
+  let f = rows.found
+  cells.filled(f.data, f.cells, f.starts, f.first, f.width, f.count, wanted, f.format.decimal_comma ? 44 : 46)
+}
+
+// How many cells a row has.
+fn width_of(rows: Rows, row: Int) -> Int {
+  let f = rows.found
+  f.width >= 0 ? f.width : f.starts[row + 1] - f.starts[row]
+}
+
+// Where a cell is; -1 when the row is too short to have it.
+fn cell(rows: Rows, row: Int, place: Int) -> Int {
+  if place < 0 or place >= width_of(rows, row) {
+    return -1
+  }
+  rows.found.cells[first_of(rows, row) + place]
+}
+
+private fn first_of(rows: Rows, row: Int) -> Int {
+  let f = rows.found
+  f.width >= 0 ? f.first + row * f.width : f.starts[row]
+}
+
+fn is_plain(rows: Rows) -> Bool {
+  rows.found.plain
+}
+
+// Every cell of a row.
+fn cells_of(rows: Rows, row: Int) -> List[String]! {
+  let from = first_of(rows, row)
+  let size = width_of(rows, row)
+  let plain = rows.found.plain
+  var out = List.filled(size, "")
+  for i in 0..size {
+    let cell = rows.found.cells[from + i]
+    if cell & DIRTY == 0 and plain {
+      out[i] = rows.found.text.slice(start_of(cell), end_of(cell))
+    } else {
+      out[i] = text_at(rows, row, i)
+    }
+  }
+  out
+}
+
+fn text_of(rows: Rows) -> String {
+  rows.found.text
+}
+
+// The text of a cell that isn't DIRTY, when `is_plain`.
+@inline
+fn plain_text(rows: Rows, cell: Int) -> String {
+  rows.found.text.slice(start_of(cell), end_of(cell))
+}
+
+// The bytes of a cell, without its quotes; none in a row too short for it.
+fn bytes_at(rows: Rows, row: Int, place: Int) -> Bytes? {
+  let cell = cell(rows, row, place)
+  if cell < 0 {
+    return none
+  }
+  let f = rows.found
+  let raw = cell & DIRTY == 0 ? f.data.slice(start_of(cell), end_of(cell)) : cells.cleaned(f.data, cell, f.rules.quote, f.rules.escape, f.format.codes).to_bytes()
+  f.format.formulas == format.Marked ? values.unmarked(raw, f.format.formula_mark) : raw
+}
+
+// The text of a cell: Invalid when it isn't UTF-8, NotFound in a row too
+// short for it.
+fn text_at(rows: Rows, row: Int, place: Int) -> String! {
+  let cell = cell(rows, row, place)
+  if cell >= 0 and cell & DIRTY == 0 and is_plain(rows) {
+    return plain_text(rows, cell)
+  }
+  match bytes_at(rows, row, place) {
+    some(b) -> match b.to_string() {
+      some(text) -> text
+      none -> {
+        let p = wrong(rows, row, place, "it isn't UTF-8. If the file is Windows-1252, the text package reads it: text.decode_windows1252(bytes)")
+        return Invalid(p.text(), p.fields())
+      }
+    }
+    none -> too_short(rows, row, place)
+  }
+}
+
+// Whether the cell stands for `none`: it's what the format writes for it, and
+// not in quotes, or nothing at all. `as_text`: an empty cell is an empty text
+// when the format writes `none` otherwise.
+fn is_none_at(rows: Rows, row: Int, place: Int, as_text: Bool) -> Bool {
+  let cell = cell(rows, row, place)
+  let empty = rows.found.format.empty
+  if cell < 0 or start_of(cell) == end_of(cell) {
+    return cell < 0 or empty == "" or not as_text
+  }
+  empty != "" and cell & QUOTED == 0 and cells.is_same(rows.found.data, cell, empty)
+}
+
+// ================================================================ places in the file
+
+// The byte of `data` where a row starts, with its quote.
+fn row_from(rows: Rows, row: Int) -> Int {
+  let f = rows.found
+  cells.row_start(f.data, start_of(f.cells[first_of(rows, row)]), f.rules.end)
+}
+
+fn line_at(rows: Rows, byte: Int) -> Int {
+  rows.found.line + cells.lines_between(rows.found.data, rows.found.from, byte)
+}
+
+// Which row of the file it is, from 1: the ones left out count too.
+fn number_of(rows: Rows, row: Int) -> Int {
+  // The problems are in order: how many come before it?
+  let n = rows.found.before + row + 1
+  var low = 0
+  var high = rows.problems.len()
+  while low < high {
+    let mid = (low + high) / 2
+    if rows.problems[mid].row <= n + mid {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  n + low
+}
+
+fn position_of(rows: Rows, row: Int) -> Position {
+  let f = rows.found
+  let byte = row_from(rows, row)
+  Position(f.byte + byte - f.from, line_at(rows, byte), number_of(rows, row) - 1, f.names)
+}
+
+// How many lines end between two places in the data.
+fn lines(rows: Rows, from: Int, to: Int) -> Int {
+  cells.lines_between(rows.found.data, from, to)
+}
+
+// How many lines end between `from` and a cell.
+fn lines_to(rows: Rows, from: Int, row: Int, place: Int) -> Int {
+  let at = cell(rows, row, place)
+  at < 0 ? 0 : lines(rows, from, start_of(at))
+}
+
+// What to call a column in a message.
+fn called(rows: Rows, place: Int) -> String {
+  let names = rows.names()
+  place < names.len() and names[place] != "" ? shown(names[place]) : "{place + 1}"
+}
+
+// The problem with a cell. `line`: where it is, when it's known.
+fn wrong_on(rows: Rows, line: Int, row: Int, place: Int, what: String) -> Problem {
+  Problem(line, number_of(rows, row), called(rows, place), message: what)
+}
+
+fn wrong(rows: Rows, row: Int, place: Int, what: String) -> Problem {
+  let cell = cell(rows, row, place)
+  let byte = cell < 0 ? row_from(rows, row) : start_of(cell)
+  wrong_on(rows, line_at(rows, byte), row, place, what)
+}
+
+// ================================================================ a cell as each type
+
+// `text_at`, `int_at`...: none of them hides anything. Invalid, with the line
+// and the column, when the cell isn't that; NotFound in a row too short for it.
+fn int_at(rows: Rows, row: Int, place: Int) -> Int! {
+  let text = text_at(rows, row, place)
+  match values.int(text) {
+    some(n) -> n
+    none -> refused(rows, row, place, text, "a whole number")
+  }
+}
+
+fn float_at(rows: Rows, row: Int, place: Int) -> Float! {
+  let text = text_at(rows, row, place)
+  match values.float(text, rows.found.format) {
+    some(x) -> x
+    none -> refused(rows, row, place, text, "a number")
+  }
+}
+
+fn decimal_at(rows: Rows, row: Int, place: Int) -> Decimal! {
+  let text = text_at(rows, row, place)
+  match values.decimal(text, rows.found.format) {
+    some(x) -> x
+    none -> refused(rows, row, place, text, "a number")
+  }
+}
+
+fn bool_at(rows: Rows, row: Int, place: Int) -> Bool! {
+  let text = text_at(rows, row, place)
+  match values.bool(text, rows.found.format) {
+    some(on) -> on
+    none -> refused(rows, row, place, text, "true or false")
+  }
+}
+
+fn time_at(rows: Rows, row: Int, place: Int, layout: String) -> time.Time! {
+  let text = text_at(rows, row, place)
+  match values.moment(text, layout, rows.found.format) {
+    some(t) -> t
+    none -> refused(rows, row, place, text, "a date")
+  }
+}
+
+private fn refused[T](rows: Rows, row: Int, place: Int, text: String, wanted: String) -> T! {
+  let p = wrong(rows, row, place, values.not_a(text, wanted))
+  return Invalid(p.text(), p.fields())
+}
+
+private fn too_short[T](rows: Rows, row: Int, place: Int) -> T! {
+  return NotFound("row {number_of(rows, row)} has {width_of(rows, row)} cells, and no column {place + 1}")
+}
+
+// ================================================================ one row
+
+/*
+  A row. Its cells are asked for by the name of their column:
+
+    row.text("city")
+    row.int("quantity")
+
+  Each fails with NotFound when there is no such column, and with Invalid, with
+  the line and the column, when the cell isn't what was asked for.
+*/
+type Record {
+  private rows: Rows
+  private index: Int
+  private first: Int
+  private width: Int
+
+  // How many cells it has.
+  fn len(self) -> Int {
+    self.width
+  }
+
+  // A cell by its place, from 0.
+  @inline
+  fn cell(self, place: Int) -> String! {
+    if place >= 0 and place < self.width {
+      let cell = self.rows.found.cells[self.first + place]
+      if cell & DIRTY == 0 and self.rows.found.plain {
+        return self.rows.found.text.slice(start_of(cell), end_of(cell))
+      }
+    }
+    text_at(self.rows, self.index, place)
+  }
+
+  // Every cell.
+  fn cells(self) -> List[String]! {
+    cells_of(self.rows, self.index)
+  }
+
+  // Every cell by its column's name.
+  fn map(self) -> Map[String, String]! {
+    var out: Map[String, String] = {}
+    let names = self.rows.names()
+    for i in 0..names.len() {
+      if i < width_of(self.rows, self.index) {
+        out[names[i]] = text_at(self.rows, self.index, i)
+      }
+    }
+    out
+  }
+
+  // Whether it's empty, or what the format writes for `none`.
+  fn is_empty(self, name: String) -> Bool! {
+    is_none_at(self.rows, self.index, self.rows.place(name), false)
+  }
+
+  fn text(self, name: String) -> String! {
+    text_at(self.rows, self.index, self.rows.place(name))
+  }
+
+  // The bytes of a cell, for a file that isn't UTF-8.
+  fn bytes(self, name: String) -> Bytes! {
+    let place = self.rows.place(name)
+    match bytes_at(self.rows, self.index, place) {
+      some(b) -> b
+      none -> too_short(self.rows, self.index, place)
+    }
+  }
+
+  fn int(self, name: String) -> Int! {
+    int_at(self.rows, self.index, self.rows.place(name))
+  }
+
+  fn float(self, name: String) -> Float! {
+    float_at(self.rows, self.index, self.rows.place(name))
+  }
+
+  fn decimal(self, name: String) -> Decimal! {
+    decimal_at(self.rows, self.index, self.rows.place(name))
+  }
+
+  // Format's `yes` or `no`, or true, false, 1 or 0.
+  fn bool(self, name: String) -> Bool! {
+    bool_at(self.rows, self.index, self.rows.place(name))
+  }
+
+  // Written as Format's `dates` says, or as 2026-12-28T09:30:00Z.
+  fn time(self, name: String) -> time.Time! {
+    time_at(self.rows, self.index, self.rows.place(name), "")
+  }
+
+  // Where it starts in the file: `csv.resume` goes on from there.
+  fn position(self) -> Position {
+    position_of(self.rows, self.index)
+  }
+}

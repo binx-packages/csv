@@ -1,0 +1,156 @@
+import csv.{Row}
+import helping.{bytes, why}
+import json
+
+#[Row]
+type Pair {
+  name: String = ""
+  count: Int = 0
+}
+
+// Gives `data` in pieces of `size` bytes.
+fn pieces(data: Bytes, size: Int) -> fn() -> Bytes?! {
+  let places: Channel[Int] = channel(1)
+  places.send(0)
+  fn() -> Bytes?! {
+    let at = places.receive() ?? 0
+    let end = at + size < data.len() ? at + size : data.len()
+    places.send(end)
+    at == end ? none : data.slice(at, end)
+  }
+}
+
+fn all(stream: csv.Stream) -> List[csv.Rows]! {
+  var out: List[csv.Rows] = []
+  while true {
+    match stream.next()? {
+      some(rows) -> out.push(rows)
+      none -> return out
+    }
+  }
+}
+
+fn test_a_file_in_pieces() -> ! {
+  var text = "name,count\n"
+  for i in 0..500 {
+    text = "{text}\"n, {i}\",{i}\n"
+  }
+  for size in [1, 2, 7, 100, 4096, 1_000_000] {
+    var pairs: List[Pair] = []
+    var line = 2
+    for rows in all(csv.stream(pieces(text.to_bytes(), size))) {
+      assert_eq(rows.row(0).position().line, line)
+      assert_eq(rows.names(), ["name", "count"])
+      line += rows.len()
+      for p in Pair.from_rows(rows) {
+        pairs.push(p)
+      }
+    }
+    assert_eq(pairs.len(), 500)
+    assert_eq(pairs[499], Pair("n, 499", 499))
+  }
+}
+
+fn test_a_wrong_cell_far_in_a_stream() -> ! {
+  let text = "name,count\n{"a,1\n".repeat(1000)}b,x\n"
+  let stream = csv.stream(pieces(text.to_bytes(), 100))
+  var said = ""
+  while said == "" {
+    match stream.next()? {
+      some(rows) -> {
+        said = why(Pair.from_rows(rows))
+      }
+      none -> break
+    }
+  }
+  assert_eq(said, "line 1002, column \"count\": \"x\" isn't a whole number")
+}
+
+fn test_a_wrong_row_ends_a_stream() -> ! {
+  let stream = csv.stream(pieces("a,b\n1,2\n3\n4,5\n".to_bytes(), 1000))
+  match stream.next()? {
+    some(rows) -> assert_eq(rows.len(), 1)
+    none -> panic("no rows")
+  }
+  assert(why(stream.next()).starts_with("line 3: 1 cells"))
+}
+
+fn test_wrong_rows_left_out_of_a_stream() -> ! {
+  let text = "a,b\n1,2\n3\n4,5\n6\n7,8\n"
+  for size in [1, 5, 100] {
+    var numbers: List[Int] = []
+    var lines: List[Int] = []
+    for rows in all(csv.stream_with(pieces(text.to_bytes(), size), csv.Format(wrong_rows: "skipped"))) {
+      for n in rows.ints("a") {
+        numbers.push(n)
+      }
+      for p in rows.problems {
+        lines.push(p.line)
+      }
+    }
+    assert_eq(numbers, [1, 4, 7])
+    assert_eq(lines, [3, 5])
+  }
+}
+
+fn test_rows_after_a_wrong_one_in_the_same_piece() -> ! {
+  // The rows of a piece were cut from the text up to its first wrong row.
+  let rows = all(csv.stream_with(pieces("a,b\n1,2\n3\nfar,away\n5".to_bytes(), 23), csv.Format(wrong_rows: "skipped")))
+  assert_eq(rows[0].lists(), [["1", "2"], ["far", "away"]])
+}
+
+fn test_going_on_from_a_position() -> ! {
+  let text = "name,count\na,1\n\"b\nb\",2\nc,3\nd,4\n"
+  let rows = csv.read(text)
+  let kept = json.encode(rows.row(2).position())
+  let from: csv.Position = json.decode(kept)
+  assert_eq(from.line, 5)
+  assert_eq(from.rows, 2)
+
+  let rest = text.to_bytes().slice(from.byte, text.len())
+  let more = all(csv.resume(pieces(rest, 3), csv.Format(), from))
+  var pairs: List[Pair] = []
+  for r in more {
+    for p in Pair.from_rows(r) {
+      pairs.push(p)
+    }
+  }
+  assert_eq(pairs, [Pair("c", 3), Pair("d", 4)])
+  assert_eq(more[0].row(0).position(), from)
+
+  // The names can be given again too, and a stream says where it is.
+  let named = csv.resume(pieces(rest, 1000), csv.Format(names: ["x", "y"]), from)
+  let _ = named.next()
+  assert_eq(named.position().line, 7)
+  assert_eq(named.position().names, ["x", "y"])
+}
+
+fn test_nothing_in_a_stream() -> ! {
+  assert_eq(all(csv.stream(pieces("".to_bytes(), 10))).len(), 0)
+  assert_eq(all(csv.stream(pieces("a,b\n".to_bytes(), 1))).len(), 0)
+  assert_eq(all(csv.stream_with(pieces("x\n\na,b\n1,2".to_bytes(), 1), csv.Format(skip_lines: 2))).len(), 1)
+  assert_eq(all(csv.stream_with(pieces("a long line\ny\nab".to_bytes(), 4), csv.Format(skip_lines: 1)))?.len(), 1)
+  assert_eq(all(csv.stream_with(pieces("//a\nb\n1\n/".to_bytes(), 1), csv.Format(comment: "//")))?.len(), 2)
+  let mark = bytes([0xEF, 0xBB, 0xBF])
+  assert_eq(all(csv.stream(pieces(mark + "a\r\n1\r\n2\r\n".to_bytes(), 1)))?[0].names(), ["a"])
+}
+
+fn test_a_row_that_never_ends() {
+  let f = csv.Format(largest_row: 1000)
+  let stream = csv.stream_with(pieces("a,b\n\"{"x".repeat(5000)}".to_bytes(), 100), f) catch e { panic(e.message) }
+  assert(why(stream.next()).contains("1000 bytes"))
+}
+
+fn test_a_source_that_fails() {
+  let broken = csv.stream(fn() -> Bytes?! { return Unavailable("the disk is gone") }) catch e { panic(e.message) }
+  assert_eq(why(broken.next()), "the disk is gone")
+  assert(why(csv.stream_with(pieces("".to_bytes(), 1), csv.Format(separator: ""))) != "")
+  assert(why(csv.resume(pieces("".to_bytes(), 1), csv.Format(separator: ""), csv.Position())) != "")
+}
+
+fn test_text_that_is_not_utf8_in_a_stream() -> ! {
+  let data = "a,b\n1,".to_bytes() + bytes([0xE9]) + "\n2,3\n".to_bytes()
+  let rows = all(csv.stream(pieces(data, 1)))
+  assert_eq(rows[0].row(0).text("a"), "1")
+  assert_eq(rows[0].row(0).bytes("b").hex(), "e9")
+}

@@ -1,0 +1,104 @@
+/*
+  speed: how fast csv reads and writes, beside the same in Go (bench/go) and
+  Rust (bench/rust). bench/run.sh runs them all.
+
+    binx run bench/speed.bx FOLDER
+
+  FOLDER has orders.csv (texts, some in quotes) and numbers.csv, which
+  bench/data.py makes. Each number is the best of several turns, in MB of the
+  file for a second.
+*/
+
+import csv.{Row}
+import fs
+import os
+import time
+
+#[Row]
+type Order {
+  id: Int = 0
+  placed: String = ""
+  city: String = ""
+  address: String = ""
+  postal_code: String = ""
+  item: String = ""
+  quantity: Int = 0
+  price: Float = 0.0
+  paid: Bool = false
+  note: String = ""
+}
+
+#[Row]
+type Stop {
+  day: Int = 0
+  bus: Int = 0
+  stop: Int = 0
+  latitude: Float = 0.0
+  longitude: Float = 0.0
+  late: Int = 0
+  people: Int = 0
+}
+
+fn best(name: String, size: Int, work: fn() -> Int!) -> ! {
+  var least = 1 << 60
+  var answer = 0
+  for turn in 0..7 {
+    let start = time.now_ns()
+    answer = work()
+    let took = time.now_ns() - start
+    if took < least {
+      least = took
+    }
+  }
+  print("{name.pad_right(22, " ")} {"{size * 1000 / least}".pad_left(5, " ")} MB/s   ({answer})")
+}
+
+// Every row, from pieces of 256 KB: nothing is made of the cells.
+fn rows_of(data: Bytes) -> Int! {
+  let at = csv.stream(pieces(data))
+  var n = 0
+  while true {
+    match at.next()? {
+      some(rows) -> n += rows.len()
+      none -> break
+    }
+  }
+  n
+}
+
+fn pieces(data: Bytes) -> fn() -> Bytes?! {
+  let places: Channel[Int] = channel(1)
+  places.send(0)
+  fn() -> Bytes?! {
+    let at = places.receive() ?? 0
+    let end = at + 262_144 < data.len() ? at + 262_144 : data.len()
+    places.send(end)
+    if at == end {
+      return none
+    }
+    data.slice(at, end)
+  }
+}
+
+fn main() -> ! {
+  let folder = os.args()[0]
+  for name in ["orders", "numbers"] {
+    let data = fs.read_bytes("{folder}/{name}.csv")
+    let text = data.to_string() ?? ""
+    best("{name}, rows", data.len(), fn() => csv.read(text).len())
+    best("{name}, rows of a stream", data.len(), fn() => rows_of(data))
+    best("{name}, texts", data.len(), fn() => csv.lists(text).len())
+    if name == "orders" {
+      best("{name}, typed", data.len(), fn() => Order.from_csv(text).len())
+      let items = Order.from_csv(text)
+      best("{name}, writing", data.len(), fn() => Order.to_csv(items).len())
+    } else {
+      best("{name}, typed", data.len(), fn() => Stop.from_csv(text).len())
+      let items = Stop.from_csv(text)
+      best("{name}, writing", data.len(), fn() => Stop.to_csv(items).len())
+      best("{name}, one column", data.len(), fn() => csv.read(text)?.floats("latitude").len())
+    }
+    let rows = csv.lists(text)
+    best("{name}, writing texts", data.len(), fn() => csv.write(rows).len())
+  }
+}

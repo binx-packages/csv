@@ -1,0 +1,152 @@
+/*
+  Texts made to break or to slow down a reader: nothing may stop the program,
+  or take longer than its size.
+*/
+
+import csv
+import helping.{why}
+import json
+import math
+import time
+
+let PIECES = ["\"", "\"", "\"\"", ",", ";", "\n", "\r", "\r\n", "\\", "#", " ", "\t", "a", "12", "-3.5", "é", "=", "::", "\\N", "\0"]
+
+fn random_text(most: Int) -> String {
+  var parts: List[String] = []
+  for i in 0..math.random_int(0, most) {
+    parts.push(PIECES[math.random_int(0, PIECES.len() - 1)])
+  }
+  parts.join("")
+}
+
+fn flip() -> Bool {
+  math.random_int(0, 1) == 1
+}
+
+fn random_format() -> csv.Format {
+  var f = csv.Format(
+    separator: [",", ";", "\t", "::"][math.random_int(0, 3)],
+    quote: ["\"", "\"", "'", ""][math.random_int(0, 3)],
+    escape: ["", "\\"][math.random_int(0, 1)],
+    doubled: flip(),
+    header: flip(),
+    uneven: flip(),
+    tolerant: flip(),
+    blank_lines: flip(),
+    comment: ["", "#"][math.random_int(0, 1)],
+    trim: [csv.Nothing, csv.All, csv.Cells, csv.Names][math.random_int(0, 3)],
+    wrong_rows: [csv.Refused, csv.Skipped][math.random_int(0, 1)],
+    row_end: ["\n", "\r\n", "a"][math.random_int(0, 2)]
+  )
+  f.codes = f.escape != "" and f.row_end != "a" and flip()
+  f
+}
+
+fn in_pieces(text: String, f: csv.Format) -> List[List[String]]! {
+  let data = text.to_bytes()
+  let places: Channel[Int] = channel(1)
+  places.send(0)
+  let stream = csv.stream_with(fn() -> Bytes?! {
+    let at = places.receive() ?? 0
+    let size = math.random_int(1, 9)
+    let end = at + size < data.len() ? at + size : data.len()
+    places.send(end)
+    at == end ? none : data.slice(at, end)
+  }, f)
+  var out: List[List[String]] = []
+  while true {
+    match stream.next()? {
+      some(rows) -> {
+        for row in rows.lists() {
+          out.push(row)
+        }
+      }
+      none -> break
+    }
+  }
+  out
+}
+
+fn test_random_texts_whole_and_in_pieces() -> ! {
+  for i in 0..20_000 {
+    let text = random_text(30)
+    let f = random_format()
+    let whole = match csv.read_with(text, f) {
+      ok(rows) -> json.encode(rows.lists())
+      err(e) -> e.message
+    }
+    let parts = match in_pieces(text, f) {
+      ok(rows) -> json.encode(rows)
+      err(e) -> e.message
+    }
+    assert(whole == parts, "{json.encode(text)} with {json.encode(f)}: {whole} whole, {parts} in pieces")
+  }
+}
+
+fn test_what_is_written_is_read() -> ! {
+  for i in 0..20_000 {
+    var f = random_format()
+    f.formulas = [csv.Kept, csv.Marked][math.random_int(0, 1)]
+    f.quoting = [csv.WhenNeeded, csv.Always, csv.Texts][math.random_int(0, 2)]
+    f.header = false
+    var rows: List[List[String]] = []
+    let width = math.random_int(1, 4)
+    for r in 0..math.random_int(1, 3) {
+      var row: List[String] = []
+      for c in 0..width {
+        row.push(random_text(5))
+      }
+      rows.push(row)
+    }
+
+    // A format with no quotes can refuse. One with neither a doubled quote
+    // nor an escape has no way to write a quote.
+    if f.quote != "" and not f.doubled and f.escape == "" {
+      continue
+    }
+    match csv.write_with(rows, f) {
+      ok(text) -> {
+        let back = csv.lists_with(text, f) catch e { [[e.message]] }
+        assert(back == rows, "{json.encode(rows)} with {json.encode(f)} is {json.encode(text)}, read as {json.encode(back)}")
+      }
+      err(e) -> assert(f.quote == "" or f.codes and width == 1, e.message)
+    }
+  }
+}
+
+fn took(work: fn()) -> Int {
+  var least = 1 << 60
+  for i in 0..3 {
+    let start = time.now_ns()
+    work()
+    let one = time.now_ns() - start
+    least = one < least ? one : least
+  }
+  least
+}
+
+fn test_the_time_grows_with_the_size() {
+  let skipped = csv.Format(header: false, wrong_rows: "skipped")
+  let slashed = csv.Format(header: false, wrong_rows: "skipped", escape: "\\")
+  let tolerant = csv.Format(header: false, tolerant: true, uneven: true)
+  let one_line = csv.Format(header: false, wrong_rows: "skipped", row_end: "a")
+  for line in ["\"\n", "\"\"\"\n", "a\"\n", "\"a\"b\n", "\\\"\n", "\"\\\"\n", "a,\"\n\"\"", ",\"\"\"\"\n", "\r", "\n", "#\n", "\"\"", "\",\"", "b\"a"] {
+    for f in [skipped, slashed, tolerant, one_line] {
+      let small = line.repeat(4000)
+      let big = line.repeat(40_000)
+      let a = took(fn() { let _ = csv.read_with(small, f) })
+      let b = took(fn() { let _ = csv.read_with(big, f) })
+
+      // Ten times as long: a hundred times the time would be quadratic.
+      assert(b < a * 25 + 100_000_000, "{json.encode(line)}: {a / 1000} us, then {b / 1000} us")
+    }
+  }
+}
+
+fn test_a_cell_as_long_as_the_file() -> ! {
+  let long = "x".repeat(5_000_000)
+  assert_eq(csv.read("a\n\"{long}\"\n")?.row(0).cell(0).len(), 5_000_000)
+  assert(why(csv.read("a\n\"{long}")).contains("never closed"))
+  assert(why(csv.read("a\n{long}\n")?.ints("a")).len() < 200)
+  assert_eq(csv.read(",".repeat(1_000_000))?.names().len(), 1_000_001)
+}

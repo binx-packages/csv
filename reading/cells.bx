@@ -1,0 +1,261 @@
+/*
+  reading/cells.bx: what is in the cells that scan.bx found: numbers, and texts
+  with their doubled quotes and escapes taken away. An inner part of the csv
+  package: use `import csv`.
+
+  Like scan.bx, it only calculates, so LLVM compiles it.
+*/
+
+import math
+import reading.scan.{DIRTY, EACH, HEAD, HIGH, LAST, end_of, others, start_of}
+
+// ================================================================ where
+
+// Where each row starts in `cells`, and where the last one ends.
+fn row_starts(cells: List[Int], end: Int) -> List[Int] {
+  var out: List[Int] = [HEAD]
+  for i in HEAD..end {
+    if cells[i] & LAST != 0 {
+      out.push(i + 1)
+    }
+  }
+  out
+}
+
+// How many lines end between two places: "\n", "\r\n" and "\r" are one each.
+@noinline
+fn lines_between(b: Bytes, from: Int, to: Int) -> Int {
+  var n = 0
+  var i = from
+  var before = 0 // 128 when the byte before was a "\r"
+
+  // Eight bytes at a time: the highest bit of each says what it is.
+  while i + 8 <= to {
+    let w = b.int64_le(i)
+    let feeds = others(w, EACH *% 10) & HIGH ^ HIGH
+    let returns = others(w, EACH *% 13) & HIGH ^ HIGH
+    let pairs = feeds & (returns << 8 | before)
+    n += math.count_ones(feeds) + math.count_ones(returns) - math.count_ones(pairs)
+    before = math.rotate_left(returns, 8) & 128
+    i += 8
+  }
+  while i < to {
+    let c = b.byte(i)
+    n += c == 13 or c == 10 and before == 0 ? 1 : 0
+    before = c == 13 ? 128 : 0
+    i++
+  }
+
+  // A pair cut in two ends after `to`.
+  before != 0 and to < b.len() and b.byte(to) == 10 ? n - 1 : n
+}
+
+// Where the row of a cell at `at` starts: after the last sign that ends one.
+fn row_start(b: Bytes, at: Int, end: Int) -> Int {
+  var i = at
+  while i > 0 {
+    let c = b.byte(i - 1)
+    if c == end or end < 0 and (c == 10 or c == 13) {
+      break
+    }
+    i--
+  }
+  i
+}
+
+// Which letter of its line the byte at `at` is, from 1. A letter of several
+// bytes is one.
+fn letter_in_line(b: Bytes, at: Int) -> Int {
+  var from = at
+  while from > 0 and b.byte(from - 1) != 10 and b.byte(from - 1) != 13 {
+    from--
+  }
+  letters_between(b, from, at) + 1
+}
+
+fn letters_between(b: Bytes, from: Int, to: Int) -> Int {
+  var n = 0
+  for i in from..to {
+    if b.byte(i) & 0xC0 != 0x80 {
+      n++
+    }
+  }
+  n
+}
+
+// ================================================================ texts
+
+fn is_same(b: Bytes, cell: Int, text: String) -> Bool {
+  let from = start_of(cell)
+  if end_of(cell) - from != text.len() {
+    return false
+  }
+  for i in 0..text.len() {
+    if b.byte(from + i) != text.byte(i) {
+      return false
+    }
+  }
+  true
+}
+
+// The text of a DIRTY cell. `codes`: \n is a line end, \t a tab.
+fn cleaned(b: Bytes, cell: Int, quote: Int, escape: Int, codes: Bool) -> List[Byte] {
+  var out: List[Byte] = []
+  let z = end_of(cell)
+  var i = start_of(cell)
+  while i < z {
+    var c = b.byte(i)
+    if c == escape and i + 1 < z {
+      i++
+      c = b.byte(i)
+      if codes {
+        c = coded(c)
+      }
+    } else if c == quote and i + 1 < z and b.byte(i + 1) == quote {
+      i++
+    }
+    out.push(c)
+    i++
+  }
+  out
+}
+
+// What MySQL and PostgreSQL mean by the letter after a backslash.
+private fn coded(c: Int) -> Int {
+  if c == 110 { // n
+    return 10
+  }
+  if c == 116 { // t
+    return 9
+  }
+  if c == 114 { // r
+    return 13
+  }
+  if c == 48 { // 0
+    return 0
+  }
+  if c == 98 { // b
+    return 8
+  }
+  if c == 102 { // f
+    return 12
+  }
+  if c == 118 { // v
+    return 11
+  }
+  c == 90 ? 26 : c // Z
+}
+
+// ================================================================ numbers
+
+let TENS = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0]
+
+// A cell that has to be read another way: the least Int.
+let ODD = -1 << 63
+
+// What a field is.
+let WHOLE = 0 // an Int
+let REAL = 1  // a Float, given by its bits
+let CELL = 2  // a text: where the cell is, as reading/scan.bx gives it
+let SLOW = 3  // anything else: always ODD
+
+// Eight bytes: "00000000", what takes a digit over nine into the highest bit,
+// and every other pair of digits.
+let ZEROS = 0x3030_3030_3030_3030
+let ABOVE_NINE = 0x7676_7676_7676_7676
+let PAIRS = 0x0000_00FF_0000_00FF
+
+/*
+  The cells of the `rows` rows for some fields: row after row, a number for
+  each field, or ODD. `wanted` has the column of each field, above the lowest
+  2 bits, and what it is. `starts` is where each row begins, for rows that
+  aren't as long as each other (`width` under 0).
+
+  A Float of up to 15 digits is a whole number divided by a power of ten, both
+  exact: so is the nearest Float. Longer ones are ODD.
+*/
+@noinline
+fn filled(b: Bytes, cells: List[Int], starts: List[Int], first: Int, width: Int, rows: Int, wanted: List[Int], point: Int) -> List[Int] {
+  let many = wanted.len()
+  var out: List[Int] = List.filled(rows * many, ODD)
+  for r in 0..rows {
+    let from = width >= 0 ? first + r * width : starts[r]
+    let to = width >= 0 ? from + width : starts[r + 1]
+    for k in 0..many {
+      let kind = wanted[k] & 3
+      let at = from + (wanted[k] >> 2)
+      let cell = kind != SLOW and at < to ? cells[at] : DIRTY
+      if cell & DIRTY != 0 {
+        // It stays ODD.
+      } else if kind == CELL {
+        out[r * many + k] = cell
+      } else {
+        var i = start_of(cell)
+        let z = end_of(cell)
+        let minus = i < z and b.byte(i) == 45
+        if i < z and (b.byte(i) == 45 or b.byte(i) == 43) {
+          i++
+        }
+
+        // 18 digits always fit in an Int.
+        let size = z - i
+        var good = size > 0 and size <= 18
+        var n = 0
+        var after = -1
+        if good and size <= 8 and z >= 8 {
+          // All at once: the last digit goes to the highest byte, and what
+          // comes before the number becomes zeros. A point is closed up.
+          var w = (b.int64_le(z - 8) ^ ZEROS) >> (64 - size * 8) << (64 - size * 8)
+          let dots = kind == REAL ? others(w, EACH *% (point ^ 48)) & HIGH ^ HIGH : 0
+          if dots != 0 {
+            let place = math.trailing_zeros(dots) - 7
+            after = 7 - place / 8
+            let low = (1 << place) - 1
+            w = w & ~(low << 8 | 255) | (w & low) << 8
+          }
+          good = (w | w +% ABOVE_NINE) & HIGH == 0
+          w = w *% 10 +% (w >> 8)
+          n = ((w & PAIRS) *% 0x000F_4240_0000_0064 +% (w >> 16 & PAIRS) *% 0x0000_2710_0000_0001) >> 32 & 0xFFFF_FFFF
+          i = z
+        }
+        while i < z and good {
+          let c = b.byte(i)
+          let digit = c - 48
+          if digit >= 0 and digit <= 9 {
+            n = n *% 10 +% digit
+          } else if c == point and kind == REAL and after < 0 {
+            after = z - i - 1
+          } else {
+            good = false
+          }
+          i++
+        }
+        if kind == WHOLE {
+          out[r * many + k] = good ? minus ? -n : n : ODD
+        } else if good and size <= 15 and (after < 0 or size > 1) {
+          let x = after > 0 ? n.to_float() / TENS[after] : n.to_float()
+          out[r * many + k] = math.float_bits(minus ? -x : x)
+        }
+      }
+    }
+  }
+  out
+}
+
+fn floats_of(bits: List[Int]) -> List[Float] {
+  var out: List[Float] = List.filled(bits.len(), 0.0)
+  for i in 0..bits.len() {
+    out[i] = math.float_from_bits(bits[i])
+  }
+  out
+}
+
+// The first number that is ODD; -1: none is.
+fn first_odd(numbers: List[Int]) -> Int {
+  for i in 0..numbers.len() {
+    if numbers[i] == ODD {
+      return i
+    }
+  }
+  -1
+}

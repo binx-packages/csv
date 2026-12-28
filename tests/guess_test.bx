@@ -1,0 +1,71 @@
+import csv
+import fs
+import helping.{bytes}
+import json
+
+fn said(text: String) -> String {
+  let f = csv.guess(text)
+  json.encode([f.separator, f.quote, f.escape, f.row_end, "{f.trim}", "{f.decimal_comma}", "{f.skip_lines}"])
+}
+
+fn test_separators() {
+  assert_eq(said("a,b,c\n1,2,3\n4,5,6\n"), said(""))
+  assert_eq(csv.guess("a;b\n1;2\n").separator, ";")
+  assert_eq(csv.guess("a\tb\r\n1\t2\r\n").separator, "\t")
+  assert_eq(csv.guess("a|b|c\r1|2|3\r").separator, "|")
+  assert_eq(csv.guess("a~b\n1~2\n").separator, "~")
+  assert_eq(csv.guess("just text\nand nothing, else\n").separator, ",")
+  assert_eq(csv.guess("10:30,a\n11:30,b\n").separator, ",")
+  assert_eq(csv.guess("a;b,c;d\n1;2;3\n4;5;6\n").separator, ";")
+  assert_eq(csv.guess("address;city\n1234, rue Peel;Montreal\n5, av. du Parc;Laval\n").separator, ";")
+}
+
+fn test_the_ends_of_lines() {
+  assert_eq(csv.guess("a,b\r\n1,2\r\n").row_end, "\r\n")
+  assert_eq(csv.guess("a,b\r1,2\r").row_end, "\r")
+  assert_eq(csv.guess("a,b\n1,2\n").row_end, "\n")
+  assert_eq(csv.guess("a,b").row_end, "\n")
+}
+
+fn test_quotes_and_escapes() {
+  assert_eq(csv.guess("'a','b, c'\n'e','f, g'\n").quote, "'")
+  assert_eq(csv.guess("it's,b\n'tis,c\n").quote, "\"")
+  assert_eq(csv.guess("a,b\n\"say \\\"hi\\\", ok\",2\n3,4\n").escape, "\\")
+  assert_eq(csv.guess("a,b\n\"C:\\x\\\",2\n\"D:\\\",4\n").escape, "")
+}
+
+fn test_spaces_and_commas() -> ! {
+  let f = csv.guess("name, note\nTom, \"x, y\"\nAna, z\n")
+  assert_eq(f.trim, csv.All)
+  assert_eq(csv.lists_with("name, note\nTom, \"x, y\"\n", f)?[1], ["Tom", "x, y"])
+  assert_eq(csv.guess("a, b\n1,2\n").trim, csv.Nothing)
+
+  assert(csv.guess("ville;total\nMontréal;12,50\nLaval;-7,25\n").decimal_comma)
+  assert(csv.guess("a;b\n1,5;2,5\n1,5;2,5\n").decimal_comma)
+  assert(not csv.guess("a;b\n1,5;2.5\n").decimal_comma)
+  assert(not csv.guess("a;b\n1;2\n").decimal_comma)
+}
+
+fn test_what_the_file_says() -> ! {
+  let f = csv.guess("sep=;\r\na;b\r\n1;2\r\n")
+  assert_eq(f.separator, ";")
+  assert_eq(f.skip_lines, 1)
+  assert_eq(csv.read_with("sep=;\r\na;b\r\n1;2\r\n", f)?.row(0).int("b"), 2)
+  assert_eq(csv.guess("sep=\t\n").separator, "\t")
+  assert_eq(csv.guess("sep=\"\na,b\n").skip_lines, 0)
+  assert_eq(csv.guess("sep='\na'b\n").separator, "'")
+
+  let marked = bytes([0xEF, 0xBB, 0xBF]) + "sep=|\na|b\n".to_bytes()
+  assert_eq(csv.guess_bytes(marked).separator, "|")
+}
+
+fn test_other_files() -> ! {
+  let ascii = csv.format("ascii")
+  assert_eq(csv.guess(csv.write_with([["a", "b"], ["c", "d"]], ascii)), ascii)
+  assert_eq(csv.guess("a;b\n1;2\n".repeat(30_000)).separator, ";")
+
+  // Bytes of any kind get an answer.
+  let _ = csv.guess_bytes(fs.read_bytes("tests/data/go.jsonl"))
+  let _ = csv.guess("\"'\\,;|\t~^:\n".repeat(10_000))
+  let _ = csv.guess("\"".repeat(100_000))
+}

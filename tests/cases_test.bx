@@ -1,0 +1,132 @@
+/*
+  What Go's encoding/csv and Rust's csv crate do with thousands of random
+  texts, against what this package does. tools/go and tools/rust made the
+  files in tests/data.
+*/
+
+import csv
+import fs
+import json
+
+type GoCase {
+  text: String = ""
+  separator: String = ","
+  comment: String = ""
+  tolerant: Bool = false
+  uneven: Bool = false
+  rows: List[List[String]] = []
+  problem: String = ""
+  line: Int = 0
+}
+
+type RustCase {
+  what: String = ""
+  text: String = ""
+  separator: String = ","
+  quote: String = ""
+  end: String = ""
+  quoting: csv.Quoting = "when-needed"
+  doubled: Bool = true
+  escape: String = ""
+  trim: csv.Trim = "nothing"
+  rows: List[List[String]] = []
+}
+
+fn shown(rows: List[List[String]]) -> String {
+  json.encode(rows)
+}
+
+// A row by its cells: `lists` of a stream that gets `size` bytes at a time.
+fn in_pieces(text: String, f: csv.Format, size: Int) -> List[List[String]]! {
+  let data = text.to_bytes()
+  let places: Channel[Int] = channel(1)
+  places.send(0)
+  let stream = csv.stream_with(fn() -> Bytes?! {
+    let at = places.receive() ?? 0
+    let end = at + size < data.len() ? at + size : data.len()
+    places.send(end)
+    at == end ? none : data.slice(at, end)
+  }, f)
+  var out: List[List[String]] = []
+  while true {
+    match stream.next()? {
+      some(rows) -> {
+        for row in rows.lists() {
+          out.push(row)
+        }
+      }
+      none -> break
+    }
+  }
+  out
+}
+
+fn test_go() -> ! {
+  var n = 0
+  for line in fs.read("tests/data/go.jsonl").trim().split("\n") {
+    let c: GoCase = json.decode(line)
+    let f = csv.Format(separator: c.separator, comment: c.comment, tolerant: c.tolerant, uneven: c.uneven, header: false)
+    match csv.lists_with(c.text, f) {
+      ok(rows) -> {
+        if c.problem != "" {
+          panic("Go finds {c.problem} on line {c.line}, and we read {shown(rows)}: {line}")
+        }
+        assert(shown(rows) == shown(c.rows), line)
+      }
+      err(e) -> {
+        if c.problem == "" {
+          panic("{e.message}: {line}")
+        }
+      }
+    }
+    match in_pieces(c.text, f, 1) {
+      ok(rows) -> assert(shown(rows) == shown(c.rows), "in pieces: {line}")
+      err(_) -> assert(c.problem != "", "in pieces: {line}")
+    }
+    n++
+  }
+  assert(n > 5000)
+}
+
+fn test_rust() -> ! {
+  for line in fs.read("tests/data/rust.jsonl").trim().split("\n") {
+    let c: RustCase = json.decode(line)
+    let f = csv.Format(
+      separator: c.separator,
+      quote: c.quote,
+      row_end: c.end,
+      quoting: c.quoting,
+      doubled: c.doubled,
+      escape: c.escape,
+      trim: c.trim,
+      header: false,
+      uneven: c.what == "read"
+    )
+    if c.what == "write" {
+      let text = csv.write_with(c.rows, f)
+
+      // The crate leaves a backslash as it is, so that it can't be read back;
+      // and takes a text like "12" for a number.
+      let same = not (c.escape != "" and shown(c.rows).contains("\\\\")) and not (c.quoting == csv.Texts and has_number(c.rows))
+      if same {
+        assert(text == c.text, line)
+      }
+      assert(shown(csv.lists_with(text, f)) == shown(c.rows), line)
+    } else {
+      assert(shown(csv.lists_with(c.text, f)) == shown(c.rows), line)
+      assert(shown(in_pieces(c.text, f, 3)) == shown(c.rows), line)
+    }
+  }
+}
+
+fn has_number(rows: List[List[String]]) -> Bool {
+  for row in rows {
+    for cell in row {
+      match cell.to_float() {
+        some(_) -> return true
+        none -> {}
+      }
+    }
+  }
+  false
+}

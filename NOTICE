@@ -1,0 +1,9 @@
+csv, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Used by the tests only, and made by programs in tools/: tests/data/go.jsonl
+holds what Go's encoding/csv answers about random texts, and
+tests/data/rust.jsonl what the Rust crate csv 1 reads and writes. No code of
+these is in this product.

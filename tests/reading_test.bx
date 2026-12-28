@@ -1,0 +1,265 @@
+import csv
+import helping.{bytes, why}
+import time
+
+let NBSP = " "
+let THIN = " "
+
+let ORDERS = "id,city,total,paid,placed\n1,Montreal,12.50,true,2026-12-28T09:30:00Z\n2,\"Laval, QC\",7.25,false,2026-12-29\n"
+
+fn test_rows_and_cells() -> ! {
+  let rows = csv.read(ORDERS)
+  assert_eq(rows.len(), 2)
+  assert_eq(rows.names().join(" "), "id city total paid placed")
+  assert_eq(rows.format().separator, ",")
+  assert_eq(rows.place("total"), 2)
+
+  let first = rows.row(0)
+  assert_eq(first.len(), 5)
+  assert_eq(first.cell(1), "Montreal")
+  assert_eq(first.text("city"), "Montreal")
+  assert_eq(first.int("id"), 1)
+  assert_eq(first.float("total"), 12.5)
+  assert_eq(first.decimal("total"), 12.50)
+  assert(first.bool("paid"))
+  assert_eq(first.time("placed").iso(), "2026-12-28T09:30:00Z")
+  assert_eq(first.map()["city"] ?? "", "Montreal")
+  assert(not first.is_empty("city"))
+  assert_eq(first.bytes("city").to_string() ?? "", "Montreal")
+
+  let second = rows.row(1)
+  assert_eq(second.cells(), ["2", "Laval, QC", "7.25", "false", "2026-12-29"])
+  assert(not second.bool("paid"))
+  assert_eq(second.time("placed").iso(), "2026-12-29T00:00:00Z")
+
+  var cities: List[String] = []
+  for row in rows.all() {
+    cities.push(row.text("city"))
+  }
+  assert_eq(cities, rows.texts("city"))
+  assert_eq(rows.lists()?[1], second.cells())
+}
+
+fn test_columns() -> ! {
+  let rows = csv.read("n,x,d\n1,1.5,0.10\n-20,2,3\n+3,-0.25,1000000000000.01\n1234567890123456789,123456789.123456789,2\n")
+  assert_eq(rows.ints("n"), [1, -20, 3, 1234567890123456789])
+  assert_eq(rows.floats("x"), [1.5, 2.0, -0.25, 123456789.123456789])
+  assert_eq(rows.decimals("d"), [0.10, 3.0, 1000000000000.01, 2.0])
+  assert_eq(why(rows.ints("x")), "line 2, column \"x\": \"1.5\" isn't a whole number")
+  assert_eq(why(rows.floats("y")), "no column \"y\". The file has \"n\", \"x\", \"d\"")
+  assert_eq(csv.read("a\n")?.ints("a"), [])
+}
+
+fn test_a_wrong_cell_is_named() -> ! {
+  let rows = csv.read("id,city,on,at\nx,\"a\nb\",maybe,yesterday\n,,,\n")
+  assert_eq(why(rows.row(0).int("id")), "line 2, column \"id\": \"x\" isn't a whole number")
+  assert_eq(why(rows.row(0).float("city")), "line 2, column \"city\": \"a\\nb\" isn't a number")
+  assert_eq(why(rows.row(0).decimal("on")), "line 3, column \"on\": \"maybe\" isn't a number")
+  assert_eq(why(rows.row(0).bool("on")), "line 3, column \"on\": \"maybe\" isn't true or false")
+  assert_eq(why(rows.row(0).time("at")), "line 3, column \"at\": \"yesterday\" isn't a date")
+  assert_eq(why(rows.row(1).int("id")), "line 4, column \"id\": it's empty, where a whole number was expected")
+  assert(rows.row(1).is_empty("id"))
+  assert(why(rows.row(1).cell(9)).contains("4 cells"))
+  assert(why(rows.row(1).cell(-1)).contains("4 cells"))
+}
+
+fn test_a_wrong_row_is_named() {
+  assert_eq(why(csv.read("a,b\n1,2\n1,2,3\n")), "line 3: 3 cells, where there should be 2. csv.Format(uneven: true) reads such rows")
+  assert(why(csv.read("a,b\n1,2\n1,x\"2\n")).starts_with("line 3, letter 4: a quote in a cell that doesn't start with one"))
+  assert(why(csv.read("a,b\n\"é\"x,2\n")).starts_with("line 2, letter 4: text after the closing quote"))
+  assert(why(csv.read("a,b\n1,2\n1,\"2\n3,4\n")).starts_with("line 3, letter 3: the quote that opens here is never closed"))
+  assert(why(csv.read("a,\"b\n")).starts_with("line 1, letter 3: the quote"))
+
+  // The problem has its parts for a program.
+  match csv.read("a,b\n1,2\n1,2,3\n") {
+    ok(_) -> panic("three cells were read")
+    err(e) -> match e.kind {
+      Invalid -> assert_eq(e.fields["line"] ?? "", "3")
+      _ -> panic("not Invalid")
+    }
+  }
+}
+
+fn test_names() -> ! {
+  let twice = csv.read("a,b,a\n1,2,3\n")
+  assert_eq(why(twice.row(0).int("a")), "several columns are called \"a\": ask for one by its place")
+  assert_eq(twice.row(0).cell(2), "3")
+
+  let loose = csv.read_with("Postal Code, Ville\nH2X 1Y4,Montréal\n", csv.Format(loose_names: true))
+  assert_eq(loose.row(0).text("postal_code"), "H2X 1Y4")
+  assert_eq(loose.row(0).text("ville"), "Montréal")
+
+  let given = csv.read_with("1,Laval\n", csv.Format(header: false, names: ["id", "city"]))
+  assert_eq(given.row(0).text("city"), "Laval")
+  assert_eq(csv.read_with("x,y\n1,Laval\n", csv.Format(names: ["id", "city"]))?.row(0).text("city"), "Laval")
+  assert_eq(why(csv.read_with("1,Laval\n", csv.Format(header: false, names: ["id"]))), "line 1: 2 cells, where there should be 1. csv.Format(uneven: true) reads such rows")
+  assert_eq(why(csv.read_with("x,y\n1,Laval\n", csv.Format(names: ["id"]))), "line 1: 2 columns, and csv.Format(names: ...) has 1 names")
+
+  let none_of_them = csv.read_with("1,2\n", csv.Format(header: false))
+  assert_eq(none_of_them.names().len(), 0)
+  assert_eq(why(none_of_them.row(0).text("a")), "no column \"a\". The file has no names")
+}
+
+fn test_nothing_to_read() -> ! {
+  assert_eq(csv.read("")?.len(), 0)
+  assert_eq(csv.read("\n\n\n")?.len(), 0)
+  assert_eq(csv.read("a,b")?.names(), ["a", "b"])
+  assert_eq(csv.read("a,b\n")?.len(), 0)
+  assert_eq(csv.read("a,b\n")?.all().len(), 0)
+  assert_eq(csv.lists("").len(), 0)
+}
+
+fn test_line_ends() -> ! {
+  for end in ["\n", "\r\n", "\r"] {
+    assert_eq(csv.lists("a,b{end}1,2{end}{end}3,4{end}"), [["a", "b"], ["1", "2"], ["3", "4"]])
+    assert_eq(csv.lists("a,b{end}1,2{end}{end}3,4"), [["a", "b"], ["1", "2"], ["3", "4"]])
+  }
+  assert_eq(csv.lists_with("a;1~b;2~", csv.Format(separator: ";", row_end: "~")), [["a", "1"], ["b", "2"]])
+  assert_eq(csv.lists_with("a\n\nb\n", csv.Format(blank_lines: true)), [["a"], [""], ["b"]])
+}
+
+fn test_dialects() -> ! {
+  assert_eq(csv.lists_with("a::b:c::d\n", csv.Format(separator: "::")), [["a", "b:c", "d"]])
+  assert_eq(csv.lists_with("'it\\'s',\\\n", csv.Format(quote: "'", escape: "\\", doubled: false)), [["it's", "\\"]])
+  assert_eq(csv.lists_with("\"a\"\"b\",\"c\"\"\"\n", csv.Format(escape: "\"")), [["a\"b", "c\""]])
+  assert_eq(csv.lists_with("a,\"b\n", csv.Format(quote: "")), [["a", "\"b"]])
+  assert_eq(csv.lists_with("# no\na,b\n# no, no, no\n1,2\n#", csv.Format(comment: "#")), [["a", "b"], ["1", "2"]])
+  assert_eq(csv.lists_with("// no\na\n", csv.Format(comment: "//")), [["a"]])
+  assert_eq(csv.lists_with(" a , \" b \" \n", csv.Format(trim: "cells")), [["a", " b "]])
+  assert_eq(csv.lists_with("a|b\n", csv.format("pipe")), [["a", "b"]])
+  assert_eq(csv.lists_with("a;b\n", csv.format("semicolon")), [["a", "b"]])
+  assert_eq(csv.lists_with("a,b\n", csv.format("comma")), [["a", "b"]])
+  assert_eq(csv.lists_with("a,b\tc\n", csv.format("tab")), [["a,b", "c"]])
+  assert_eq(csv.lists_with("a\\\tb\\n\\t\\r\\0\\b\\f\\v\\Z\\q\t\\N\n", csv.format("mysql")), [["a\tb\n\t\r\0{sign(8)}{sign(12)}{sign(11)}{sign(26)}q", "N"]])
+
+  let ascii = csv.format("ascii")
+  assert_eq(csv.lists_with("a,\n\"{ascii.separator}b{ascii.row_end}", ascii), [["a,\n\"", "b"]])
+}
+
+fn sign(code: Int) -> String {
+  bytes([code]).to_string() ?? ""
+}
+
+fn test_postgres_none() -> ! {
+  var f = csv.format("postgres")
+  f.names = ["id", "note"]
+  let rows = csv.read_with("1\t\\N\n2\tN\n3\t\n", f)
+  assert(rows.row(0).is_empty("note"))
+  assert(not rows.row(1).is_empty("note"))
+}
+
+fn test_the_header_may_be_trimmed_alone() -> ! {
+  let rows = csv.read_with(" id , city \n 1 , Laval \n", csv.Format(trim: "names"))
+  assert_eq(rows.names(), ["id", "city"])
+  assert_eq(rows.row(0).text("city"), " Laval ")
+  assert_eq(csv.read_with(" id , city \n 1 , Laval \n", csv.Format(trim: "all"))?.row(0).text("city"), "Laval")
+}
+
+fn test_the_byte_order_mark_and_lines_to_skip() -> ! {
+  let mark = bytes([0xEF, 0xBB, 0xBF]).to_string() ?? ""
+  assert_eq(csv.read("{mark}id\n1\n")?.names(), ["id"])
+  assert_eq(csv.read_with("Rapport\n\nid\n1\n", csv.Format(skip_lines: 2))?.names(), ["id"])
+  assert_eq(csv.read_with("one line", csv.Format(skip_lines: 2))?.len(), 0)
+  assert(why(csv.read_bytes(bytes([0xFF, 0xFE, 97, 0]))).contains("UTF-16"))
+  assert(why(csv.read_bytes(bytes([0xFE, 0xFF, 0, 97]))).contains("UTF-16"))
+}
+
+fn test_bytes_that_are_not_utf8() -> ! {
+  // "é" in Windows-1252, and a cell with doubled quotes.
+  let data = "id,city\n1,Montr".to_bytes() + bytes([0xE9]) + "al\n2,\"La\"\"val\"\n".to_bytes()
+  let rows = csv.read_bytes(data)
+  assert_eq(rows.row(0).text("id"), "1")
+  assert(why(rows.row(0).text("city")).starts_with("line 2, column \"city\": it isn't UTF-8"))
+  assert_eq(rows.row(0).bytes("city").hex(), "4d6f6e7472e9616c")
+  assert_eq(rows.row(1).text("city"), "La\"val")
+  assert(why(csv.read_bytes(bytes([0xE9, 10, 97, 10]))).starts_with("line 1, column 1: the header isn't UTF-8"))
+  assert_eq(csv.read_bytes_with("a;b\n1;2\n".to_bytes(), csv.format("semicolon"))?.row(0).text("b"), "2")
+}
+
+fn test_uneven_rows() -> ! {
+  let rows = csv.read_with("a,b,c\n1\n1,2,3,4\n5,6,7\n", csv.Format(uneven: true))
+  assert_eq(rows.len(), 3)
+  assert_eq(rows.row(0).cells(), ["1"])
+  assert_eq(rows.row(1).cells(), ["1", "2", "3", "4"])
+  assert_eq(rows.ints("a"), [1, 1, 5])
+  assert_eq(why(rows.row(0).text("c")), "row 1 has 1 cells, and no column 3")
+  assert_eq(why(rows.row(0).bytes("c")), "row 1 has 1 cells, and no column 3")
+  assert_eq(rows.row(0).map().len(), 1)
+  assert_eq(rows.row(1).map().len(), 3)
+  assert_eq(rows.row(2).position().line, 4)
+}
+
+fn test_wrong_rows_can_be_left_out() -> ! {
+  let rows = csv.read_with("a,b\n1,2\n1,2,3\n4,5\n\"6\"x,7\n8,9\n1,\"2\n", csv.Format(wrong_rows: "skipped"))
+  assert_eq(rows.len(), 3)
+  assert_eq(rows.ints("a"), [1, 4, 8])
+  assert_eq(rows.problems.len(), 3)
+  assert_eq(rows.problems[0].text(), "line 3: 3 cells, where there should be 2. csv.Format(uneven: true) reads such rows")
+  assert_eq(rows.problems[1].row, 4)
+  assert_eq(rows.problems[2].line, 7)
+
+  // Rows keep the place they have in the file.
+  assert_eq(rows.row(2).position().line, 6)
+  assert_eq(rows.row(2).position().rows, 4)
+  assert_eq(rows.row(0).position().rows, 0)
+
+  // A header that can't be read has no rows to go on with.
+  assert(why(csv.read_with("a\"b\n1\n", csv.Format(wrong_rows: "skipped"))).contains("letter 2"))
+}
+
+fn test_tolerant() -> ! {
+  assert_eq(csv.lists_with("a \"b\" c,\"d\"e\",f\n", csv.Format(tolerant: true)), [["a \"b\" c", "d\"e", "f"]])
+  assert_eq(csv.lists_with("1,\"open", csv.Format(tolerant: true)), [["1", "open"]])
+}
+
+fn test_numbers_as_people_write_them() -> ! {
+  let rows = csv.read_with("n;x\n1 234;1 234,50\n5;-0,25\n6;7\n", csv.Format(separator: ";", decimal_comma: true))
+  assert_eq(rows.decimals("x"), [1234.50, -0.25, 7.0])
+  assert_eq(rows.floats("x"), [1234.5, -0.25, 7.0])
+  assert_eq(csv.read("x\n1e3\n.5\n5.\n-7\n")?.floats("x"), [1000.0, 0.5, 5.0, -7.0])
+  for wrong in ["-", ".", "+", "1.2.3", "1-2", "0x10", "nan", "1,5", "1e999", " ", "--1", "12345678901234567890123.4.5"] {
+    let one = csv.read("x\n\"{wrong}\"\n")
+    assert(why(one.floats("x")) != "", wrong)
+    assert(why(one.row(0).float("x")) != "", wrong)
+  }
+  for wrong in ["9223372036854775808", "1.0", "1e3", "-", "+-1", "1 2", "+", " 1", "12345678x", "x2345678"] {
+    assert(why(csv.read("x\n\"{wrong}\"\n")?.ints("x")) != "", wrong)
+  }
+  assert_eq(csv.read("x\n-9223372036854775808\n9223372036854775807\n")?.ints("x"), [-9223372036854775807 - 1, 9223372036854775807])
+}
+
+fn test_numbers_with_a_comma() -> ! {
+  let f = csv.Format(separator: ";", decimal_comma: true)
+  let good = {"1{NBSP}234,5": 1234.5, "12 345 678": 12345678.0, "-1 000,25": -1000.25, "1{THIN}000": 1000.0}
+  for text in good.keys() {
+    assert_eq(csv.read_with("x\n{text}\n", f)?.floats("x"), [good[text] ?? 0.0])
+  }
+  for wrong in ["1.5", "12 34,5", "1 2345", "1,5,5", "1,234 567", "1 000 "] {
+    assert(why(csv.read_with("x\n\"{wrong}\"\n", f)?.floats("x")) != "", wrong)
+  }
+}
+
+fn test_a_long_list_of_names_is_cut() -> ! {
+  var names: List[String] = []
+  for i in 0..500 {
+    names.push("column {i} {"é".repeat(60)}")
+  }
+  let rows = csv.read("{names.join(",")}\n")
+  let said = why(rows.place("x"))
+  assert(said.ends_with("...\", and 480 more"), said)
+  assert(said.len() < 1500)
+}
+
+fn test_dates() -> ! {
+  let rows = csv.read_with("at\n28/12/2026\n", csv.Format(dates: "DD/MM/YYYY"))
+  assert_eq(rows.row(0).time("at"), time.parse("2026-12-28T00:00:00Z"))
+}
+
+fn test_yes_and_no() -> ! {
+  let rows = csv.read_with("on\noui\nnon\ntrue\n0\n", csv.Format(yes: "oui", no: "non"))
+  var got: List[Bool] = []
+  for row in rows.all() {
+    got.push(row.bool("on"))
+  }
+  assert_eq(got, [true, false, true, false])
+}

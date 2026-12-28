@@ -1,0 +1,278 @@
+/*
+  reading/values.bx: a cell's text as a number, a yes or no, or a date, and
+  what is said when it isn't one. An inner part of the csv package: use
+  `import csv`.
+*/
+
+import formats.format.{Format}
+import time
+
+// ================================================================ what is wrong
+
+/*
+  A row or a cell that can't be read. `line` counts the lines of the file from
+  1, and `row` the rows after the header. `column` is the column's name, or its
+  number when it has none; "" when the whole row is wrong. `letter` says where
+  in the line, from 1; 0 when the column says it.
+*/
+type Problem {
+  line: Int
+  row: Int
+  column: String = ""
+  letter: Int = 0
+  message: String
+
+  fn text(self) -> String {
+    let place = self.column != "" ? ", column {self.column}" : self.letter > 0 ? ", letter {self.letter}" : ""
+    "line {self.line}{place}: {self.message}"
+  }
+
+  // For a failure's fields: "line", "row" and "column".
+  fn fields(self) -> Map[String, String] {
+    var fields = {"line": "{self.line}", "row": "{self.row}"}
+    if self.column != "" {
+      fields["column"] = self.column
+    }
+    fields
+  }
+}
+
+// A cell's text for a message, on one line: only its start when it's long.
+fn shown(text: String) -> String {
+  var end = 40
+  var more = "..."
+  if text.len() <= end {
+    end = text.len()
+    more = ""
+  }
+  while end < text.len() and text.byte(end) & 0xC0 == 0x80 {
+    end--
+  }
+  "\"{text.slice(0, end).replace("\n", "\\n").replace("\r", "\\r")}{more}\""
+}
+
+// ================================================================ one value
+
+fn int(text: String) -> Int? {
+  let sign = text.starts_with("+") or text.starts_with("-")
+  if not only_digits(text, sign ? 1 : 0) {
+    return none
+  }
+  text.slice(text.starts_with("+") ? 1 : 0, text.len()).to_int()
+}
+
+private fn only_digits(text: String, from: Int) -> Bool {
+  for i in from..text.len() {
+    if text.byte(i) < 48 or text.byte(i) > 57 {
+      return false
+    }
+  }
+  text.len() > from
+}
+
+fn float(text: String, f: Format) -> Float? {
+  let t = f.decimal_comma ? pointed(text) : text
+  plain_number(t) ? t.to_float() : none
+}
+
+fn decimal(text: String, f: Format) -> Decimal? {
+  let t = f.decimal_comma ? pointed(text) : text
+  plain_number(t) ? t.to_decimal() : none
+}
+
+// Digits, a point, an exponent: no spaces, no `inf`, no `0x`.
+private fn plain_number(text: String) -> Bool {
+  var digits = 0
+  for i in 0..text.len() {
+    let c = text.byte(i)
+    if c >= 48 and c <= 57 {
+      digits++
+    } else if not (c == 43 or c == 45 or c == 46 or (c == 69 or c == 101) and digits > 0) {
+      return false
+    }
+  }
+  digits > 0
+}
+
+// "1 234,50" as "1234.50", and "" when it isn't written so. The spaces between
+// thousands may be of the kinds that don't break a line.
+private fn pointed(text: String) -> String {
+  with_point(text).to_bytes().to_string() ?? ""
+}
+
+private fn with_point(text: String) -> List[Byte] {
+  let none_of_it: List[Byte] = []
+  var out: List[Byte] = []
+  var group = -1 // digits since the last space; -1: there was none
+  var comma = false
+  var i = 0
+  while i < text.len() {
+    let c = text.byte(i)
+    let space = space_at(text, i)
+    if space > 0 or c == 44 {
+      if comma or group >= 0 and group != 3 or space > 0 and i == 0 {
+        return none_of_it
+      }
+      group = space > 0 ? 0 : -1
+    }
+    if c == 46 {
+      return none_of_it
+    }
+    if c == 44 {
+      comma = true
+      out.push(46)
+    } else if space == 0 {
+      out.push(c)
+      if group >= 0 {
+        group++
+      }
+    }
+    i += space > 0 ? space : 1
+  }
+  group < 0 or group == 3 ? out : none_of_it
+}
+
+// The bytes of the space at `i`: usual, or one of the two that don't break a
+// line. 0: there is none.
+private fn space_at(text: String, i: Int) -> Int {
+  let c = text.byte(i)
+  if c == 32 {
+    return 1
+  }
+  if c == 0xC2 and text.byte(i + 1) == 0xA0 {
+    return 2
+  }
+  c == 0xE2 and text.byte(i + 1) == 0x80 and text.byte(i + 2) == 0xAF ? 3 : 0
+}
+
+fn bool(text: String, f: Format) -> Bool? {
+  if text == f.yes {
+    return true
+  }
+  if text == f.no {
+    return false
+  }
+  match text.lower() {
+    "true", "1" -> true
+    "false", "0" -> false
+    _ -> none
+  }
+}
+
+// `layout`: the column's own; "": the format's.
+fn moment(text: String, layout: String, f: Format) -> time.Time? {
+  let how = layout ?: f.dates
+  let got = how == "" ? time.parse(text) : time.parse_format(text, how)
+  match got {
+    ok(t) -> t
+    err(_) -> none
+  }
+}
+
+// ================================================================ names
+
+// A name without what `loose_names` doesn't look at: "Code postal" and
+// "code_postal" are both "codepostal".
+fn loose(name: String) -> String {
+  var t = name.lower()
+  for sign in [" ", "-", "_", "."] {
+    t = t.replace(sign, "")
+  }
+  t
+}
+
+// "a, b, c" for a message, and not a thousand of them.
+fn listed(names: List[String]) -> String {
+  if names.len() == 0 {
+    return "no names"
+  }
+  var out: List[String] = []
+  for i in 0..names.len() {
+    if i == 20 {
+      out.push("and {names.len() - 20} more")
+      break
+    }
+    out.push(shown(names[i]))
+  }
+  out.join(", ")
+}
+
+fn not_a(text: String, wanted: String) -> String {
+  text == "" ? "it's empty, where {wanted} was expected" : "{shown(text)} isn't {wanted}"
+}
+
+// ================================================================ formulas
+
+// Whether a spreadsheet would run this text: it starts with one of
+// = + - @, a tab or a line end, and isn't a number.
+fn is_formula(b: Bytes) -> Bool {
+  if b.len() == 0 {
+    return false
+  }
+  match b.byte(0) {
+    61, 64, 9, 10, 13 -> true
+    43, 45 -> not looks_like_number(b)
+    // The wide forms of = + - @, which some spreadsheets take for the same.
+    0xEF -> b.len() > 2 and b.byte(1) == 0xBC and wide_sign(b.byte(2))
+    _ -> false
+  }
+}
+
+private fn wide_sign(c: Int) -> Bool {
+  c == 0x9D or c == 0x8B or c == 0x8D or c == 0xA0
+}
+
+// A sign, then digits with at most one point or comma, and an exponent.
+private fn looks_like_number(b: Bytes) -> Bool {
+  var points = 0
+  var digits = 0
+  var i = 1
+  while i < b.len() {
+    let c = b.byte(i)
+    if c >= 48 and c <= 57 {
+      digits++
+    } else if (c == 46 or c == 44) and points == 0 {
+      points = 1
+    } else if (c == 101 or c == 69) and digits > 0 {
+      return only_digits_after_sign(b, i + 1)
+    } else {
+      return false
+    }
+    i++
+  }
+  digits > 0
+}
+
+private fn only_digits_after_sign(b: Bytes, at: Int) -> Bool {
+  var i = at
+  if i < b.len() and (b.byte(i) == 43 or b.byte(i) == 45) {
+    i++
+  }
+  let from = i
+  while i < b.len() and b.byte(i) >= 48 and b.byte(i) <= 57 {
+    i++
+  }
+  i == b.len() and i > from
+}
+
+// Whether writing puts a mark before the text: it's a formula, or one with
+// marks before it already, which would be taken for ours.
+fn needs_mark(b: Bytes, mark: String) -> Bool {
+  var at = 0
+  while mark != "" and starts_at(b, at, mark) {
+    at += mark.len()
+  }
+  is_formula(b.slice(at, b.len()))
+}
+
+// The text without the mark that writing put before it.
+fn unmarked(b: Bytes, mark: String) -> Bytes {
+  if starts_at(b, 0, mark) and needs_mark(b.slice(mark.len(), b.len()), mark) {
+    return b.slice(mark.len(), b.len())
+  }
+  b
+}
+
+private fn starts_at(b: Bytes, at: Int, mark: String) -> Bool {
+  at + mark.len() <= b.len() and b.slice(at, at + mark.len()) == mark.to_bytes()
+}

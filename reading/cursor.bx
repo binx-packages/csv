@@ -1,0 +1,331 @@
+/*
+  reading/cursor.bx: goes through a file, from its first byte to its last. An
+  inner part of the csv package: use `import csv`.
+
+  A Cursor has the data that came so far, and where it is in it. `step` reads
+  the next rows. Then either `rows` has them, or it's `hungry` and needs more
+  data (`feed`), or `wrong` says what stopped it, or it's `done()`.
+*/
+
+import formats.format.{Format, Rules}
+import reading.cells
+import reading.rows.{Found, Position, Rows}
+import reading.scan.{CELLS, DONE, FOUND, HEAD, LONGEST, PROBLEM, QUOTE_INSIDE, ROWS, TEXT_AFTER, WHERE, WIDTH, WRONG_WIDTH}
+import reading.values.{Problem}
+
+// More cells than any data has.
+let ALL = 1 << 60
+
+type Cursor {
+  format: Format
+  rules: Rules
+
+  // What came, and whether nothing comes after it. `text` is the same data,
+  // when it's text from its first byte to its last.
+  data: Bytes = "".to_bytes()
+  text: String = ""
+  is_text: Bool = false
+  last: Bool = false
+
+  // Where it is in `data`; whether the header was read, and what is in it.
+  at: Int = 0
+  started: Bool = false
+  names: List[String] = []
+  keys: List[String] = []
+
+  // A place in `data` whose line in the file is known, and the rows so far.
+  from: Int = 0
+  byte: Int
+  line: Int
+  read: Int
+
+  // How many letters its line has before `from`.
+  letters: Int = 0
+
+  // The most data at once: where a cell is and its size go into one number.
+  largest: Int = LONGEST
+
+  // What the last step came to.
+  rows: Rows? = none
+  hungry: Bool = false
+  wrong: Problem? = none
+
+  // ================================================================ data
+
+  // The next piece of the file. Of the ones before, what was read is dropped.
+  var fn feed(self, more: Bytes) {
+    self.move_to(self.at)
+    self.data = self.left() > 0 ? self.data.slice(self.at, self.data.len()) + more : more
+    self.from = 0
+    self.at = 0
+    self.is_text = false
+  }
+
+  // Bytes that came and weren't read yet.
+  fn left(self) -> Int {
+    self.data.len() - self.at
+  }
+
+  fn done(self) -> Bool {
+    self.last and self.started and self.left() == 0
+  }
+
+  // Where the next row starts in the file.
+  fn position(self) -> Position {
+    Position(self.byte + self.at - self.from, self.line_at(self.at), self.read, self.names)
+  }
+
+  private fn line_at(self, at: Int) -> Int {
+    self.line + cells.lines_between(self.data, self.from, at)
+  }
+
+  // Which letter of its line it is, from 1.
+  private fn letter_at(self, at: Int) -> Int {
+    if cells.lines_between(self.data, self.from, at) > 0 {
+      return cells.letter_in_line(self.data, at)
+    }
+    self.letters + cells.letters_between(self.data, self.from, at) + 1
+  }
+
+  // Lines are counted from here from now on.
+  var fn move_to(self, at: Int) {
+    self.letters = self.letter_at(at) - 1
+    self.line = self.line_at(at)
+    self.byte += at - self.from
+    self.from = at
+  }
+
+  // ================================================================ the next rows
+
+  // Up to about `most` cells of rows, or all that there are up to a wrong one.
+  var fn step(self, most: Int) {
+    self.rows = none
+    self.hungry = false
+    if self.data.len() > self.largest {
+      self.wrong = Problem(self.line, self.read, message: "more than {self.largest >> 20} MB at once. csv.stream reads a file of any size")
+      return
+    }
+    if not self.started {
+      self.start()
+    }
+    if not self.started or self.done() {
+      return
+    }
+
+    let got = scan.scan(self.data, self.at, self.last, most, self.rules.numbers, self.rules.marks)
+    let count = got[ROWS]
+    var next = got[DONE]
+    var problems: List[Problem] = []
+
+    // The rows before a wrong one come first; the next step stops at once.
+    if got[PROBLEM] != 0 and (count == 0 or self.format.wrong_rows == format.Skipped) {
+      let problem = self.problem_of(got, self.read + count + 1)
+      if self.format.wrong_rows == format.Refused {
+        self.wrong = problem
+        return
+      }
+      let after = got[PROBLEM] == WRONG_WIDTH ? got[WHERE] : scan.line_end(self.data, got[WHERE], self.rules.end, self.last)
+      if after >= 0 {
+        problems.push(problem)
+        next = after
+      }
+    }
+
+    if count == 0 and problems.len() == 0 {
+      self.at = next
+      self.hungry = not self.last
+      return
+    }
+    if self.rules.numbers[6] == 0 {
+      self.rules.numbers[6] = got[WIDTH]
+    }
+    self.rows = rows.made(self.found(got, count, next), problems)
+    self.at = next
+    self.read += count + problems.len()
+    if problems.len() > 0 {
+      // The next problem counts its line from here, not from the start again.
+      self.move_to(next)
+    }
+  }
+
+  // The same, with the rows after a wrong one that was left out too.
+  var fn step_over(self) {
+    self.step(ALL)
+    if self.format.wrong_rows == format.Refused {
+      return
+    }
+    var all: List[Rows] = []
+    while true {
+      match self.rows {
+        some(more) -> all.push(more)
+        none -> break
+      }
+      self.step(ALL)
+    }
+    if all.len() > 0 {
+      self.rows = rows.joined(all)
+      self.hungry = false
+    }
+  }
+
+  // No rows, of a file that has none.
+  fn no_rows(self) -> Rows {
+    var none_of_them: List[Int] = List.filled(HEAD, 0)
+    none_of_them[CELLS] = HEAD
+    none_of_them[WIDTH] = self.names.len()
+    rows.made(self.found(none_of_them, 0, self.at), [])
+  }
+
+  private fn found(self, got: List[Int], count: Int, next: Int) -> Found {
+    var text = self.text
+    var is_text = self.is_text
+    if not is_text and not self.last {
+      match self.data.slice(0, next).to_string() {
+        some(t) -> {
+          text = t
+          is_text = true
+        }
+        none -> {}
+      }
+    }
+    let uneven = self.format.uneven
+    Found(
+      data: self.data,
+      text: text,
+      is_text: is_text,
+      plain: is_text and self.format.formulas != format.Marked,
+      cells: got,
+      first: HEAD,
+      width: uneven ? -1 : got[WIDTH],
+      starts: uneven ? cells.row_starts(got, got[CELLS]) : [],
+      count: count,
+      format: self.format,
+      rules: self.rules,
+      names: self.names,
+      keys: self.keys,
+      from: self.from,
+      byte: self.byte,
+      line: self.line,
+      before: self.read
+    )
+  }
+
+  // ================================================================ the start of the file
+
+  // The byte-order mark, the lines to skip and the header. It leaves
+  // `started` false when it needs more data, or when something is wrong.
+  private var fn start(self) {
+    var at = self.at
+    let d = self.data
+    if d.len() < 3 and not self.last {
+      self.hungry = true
+      return
+    }
+    if d.len() >= 3 and d.byte(0) == 0xEF and d.byte(1) == 0xBB and d.byte(2) == 0xBF {
+      at = 3
+    }
+    if d.len() >= 2 and (d.byte(0) == 0xFF and d.byte(1) == 0xFE or d.byte(0) == 0xFE and d.byte(1) == 0xFF) {
+      self.wrong = Problem(1, 0, message: "the file is UTF-16. The text package reads it: text.decode_utf16(bytes, true)")
+      return
+    }
+    for i in 0..self.format.skip_lines {
+      if at >= 0 and at < d.len() {
+        at = scan.line_end(d, at, self.rules.end, self.last)
+      }
+    }
+    if at < 0 or at >= d.len() and not self.last {
+      self.hungry = true
+      return
+    }
+
+    if self.format.header {
+      let got = scan.scan(d, at, self.last, HEAD + 1, self.rules.numbers, self.rules.marks)
+      if got[PROBLEM] != 0 {
+        self.wrong = self.problem_of(got, 0)
+        return
+      }
+      if got[ROWS] == 0 and not self.last {
+        self.hungry = true
+        return
+      }
+      self.rules.numbers[6] = got[WIDTH]
+      self.names_from(self.found(got, got[ROWS], got[DONE]))
+      at = got[DONE]
+    }
+    self.name_columns()
+    if self.wrong_yet() {
+      return
+    }
+    self.at = at
+    self.started = true
+  }
+
+  private fn wrong_yet(self) -> Bool {
+    match self.wrong {
+      some(_) -> true
+      none -> false
+    }
+  }
+
+  // The names in the header, which is the only row of `f`.
+  private var fn names_from(self, f: Found) {
+    let header = rows.made(f, [])
+    for i in 0..f.count {
+      for k in 0..rows.width_of(header, i) {
+        let name = rows.text_at(header, i, k) catch _ {
+          self.wrong = Problem(self.line_at(rows.row_from(header, i)), 0, "{k + 1}", message: "the header isn't UTF-8. If the file is Windows-1252, the text package reads it: text.decode_windows1252(bytes)")
+          return
+        }
+        self.names.push(self.format.trim == format.Names or self.format.trim == format.All ? name.trim() : name)
+      }
+    }
+  }
+
+  // The names that the program gave go before the file's.
+  var fn name_columns(self) {
+    let given = self.format.names
+    if given.len() > 0 {
+      let width = self.rules.numbers[6]
+      if width > 0 and width != given.len() {
+        self.wrong = Problem(self.line_at(self.at), 0, message: "{width} columns, and csv.Format(names: ...) has {given.len()} names")
+        return
+      }
+      if width == 0 {
+        self.rules.numbers[6] = given.len()
+      }
+      self.names = given
+    }
+    for name in self.names {
+      self.keys.push(self.format.loose_names ? values.loose(name) : name)
+    }
+  }
+
+  // ================================================================ what is wrong
+
+  private fn problem_of(self, got: List[Int], row: Int) -> Problem {
+    if got[PROBLEM] == WRONG_WIDTH {
+      let what = "{got[FOUND]} cells, where there should be {got[WIDTH]}. csv.Format(uneven: true) reads such rows"
+      return Problem(self.line_at(got[DONE]), row, message: what)
+    }
+    var what = "the quote that opens here is never closed"
+    if got[PROBLEM] == QUOTE_INSIDE {
+      what = "a quote in a cell that doesn't start with one. csv.Format(tolerant: true) reads it as text"
+    } else if got[PROBLEM] == TEXT_AFTER {
+      what = "text after the closing quote. A quote inside quotes is written twice; csv.Format(tolerant: true) reads it as text"
+    }
+    let at = got[WHERE]
+    Problem(self.line_at(at), row, letter: self.letter_at(at), message: what)
+  }
+}
+
+// A cursor at the start of a file, or at `from`.
+fn cursor(f: Format, from: Position) -> Cursor! {
+  var c = Cursor(format: f, rules: f.rules(), byte: from.byte, line: from.line, read: from.rows)
+  if from.byte > 0 {
+    c.names = f.names.len() > 0 ? f.names : from.names
+    c.format.names = c.names
+    c.started = true
+    c.name_columns()
+  }
+  c
+}
