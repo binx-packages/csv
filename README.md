@@ -28,8 +28,6 @@ print(text)                                                 // city,total and "L
 binx add github.com/binx-packages/csv
 ```
 
-It needs a BinX with private fields.
-
 ## Contents
 
 - [Reading](#reading)
