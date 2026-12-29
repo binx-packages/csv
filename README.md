@@ -1,6 +1,6 @@
 # csv
 
-Reads and writes files of rows, like the ones spreadsheets, banks and databases give, for [BinX](https://binx-lang.org). In PHP these are `fgetcsv`, `league/csv` and Laravel Excel's CSV.
+Reads and writes files of rows, like the ones spreadsheets, banks and databases give, for [BinX](https://binx-lang.org). Rows become values of your own types, and back.
 
 ```binx
 import csv
