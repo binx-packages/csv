@@ -96,6 +96,27 @@ fn test_the_byte_order_mark() -> ! {
   assert_eq(data.hex(), "efbbbfc3a90a")
 }
 
+// A first cell that begins with the character of that mark was read as the mark, and
+// lost it: `[["\u{feff}"]]` gave no row at all. Found by the package proptest.
+fn test_a_cell_that_looks_like_the_mark() -> ! {
+  for rows in [[["\u{feff}"]], [["\u{feff}a", "b"], ["\u{feff}", "c"]], [["\u{feff}\"x\"", "\n"]]] {
+    for bom in [false, true] {
+      assert_eq(csv.lists(csv.write_with(rows, csv.Format(bom: bom))), rows)
+    }
+    var w = csv.writer()
+    for r in rows {
+      for c in r {
+        w.text(c)
+      }
+      w.end_row()
+    }
+    assert_eq(csv.lists(w.bytes().to_string() ?? ""), rows)
+  }
+
+  // Only at the beginning: elsewhere it's a character like another.
+  assert_eq(csv.write([["a"], ["\u{feff}"]]), "a\n\u{feff}\n")
+}
+
 fn test_what_cannot_be_written() -> ! {
   assert_eq(why(csv.write([["a", "b"], ["c"]])), "csv: row 2: 1 cells, where there should be 2. csv.Format(uneven: true) writes such rows")
   assert_eq(why(csv.write([["a", "b"], ["c", "d", "e"]])), "csv: row 2: 3 cells, where there should be 2. csv.Format(uneven: true) writes such rows")

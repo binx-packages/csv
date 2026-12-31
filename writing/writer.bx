@@ -59,6 +59,8 @@ type Writer {
   private out: List[String] = []
   private raw_out: List[Byte] = []
   private is_text: Bool = true
+  // Nothing was written yet.
+  private fresh: Bool = true
 
   private count: Int = 0
   private width: Int
@@ -306,6 +308,7 @@ type Writer {
   // Keeps what signs.written made.
   private var fn keep(self, made: Bytes) {
     let piece = made.slice(0, made.int64_le(made.len() - 8))
+    self.protect(piece)
     match self.is_text ? piece.to_string() : none {
       some(text) -> self.out.push(text)
       none -> {
@@ -368,7 +371,22 @@ type Writer {
     self.made_of = []
   }
 
+  // Readers pass over a byte order mark at the beginning. When the first cell begins
+  // with that very character, one goes before it.
+  private var fn protect(self, piece: Bytes) {
+    if not self.fresh or piece.len() == 0 {
+      return
+    }
+    self.fresh = false
+    if not self.format.bom and piece.len() >= 3 and piece.byte(0) == 0xEF and piece.byte(1) == 0xBB and piece.byte(2) == 0xBF {
+      self.out.push("\u{feff}")
+    }
+  }
+
   private var fn add(self, text: String) {
+    if self.fresh {
+      self.protect(text.to_bytes())
+    }
     if self.is_text {
       self.out.push(text)
     } else {
@@ -398,8 +416,7 @@ fn writer(f: Format) -> Writer! {
     width: f.uneven ? -1 : f.width
   )
   if f.bom {
-    let mark: List[Byte] = [0xEF, 0xBB, 0xBF]
-    w.out.push(mark.to_bytes().to_string() ?? "")
+    w.out.push("\u{feff}")
   }
   w
 }
