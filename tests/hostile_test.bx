@@ -3,6 +3,7 @@
   or take longer than its size.
 */
 
+import http
 import csv
 import helping.{why}
 import json
@@ -149,4 +150,23 @@ fn test_a_cell_as_long_as_the_file() -> ! {
   assert(why(csv.read("a\n\"{long}")).contains("never closed"))
   assert(why(csv.read("a\n{long}\n")?.ints("a")).len() < 200)
   assert_eq(csv.read(",".repeat(1_000_000))?.names().len(), 1_000_001)
+}
+
+// A visitor's body may hold bytes that aren't text: a cell of them fails, and the others
+// are read. None stops the program.
+fn test_a_body_that_is_not_text() -> ! {
+  for broken in [[195], [128], [255], [0xC3, 0x28]] {
+    let bad = http.bytes(Bytes.from_list(broken) ?? "".to_bytes(), "").body
+    for text in ["price\n" + bad + "\n5\n", "price\n" + bad, "\n" + bad, bad] {
+      let _ = csv.read(text) catch e {
+        assert(e.message != "")
+        continue
+      }
+      let _ = csv.lists(text) catch _ { [] }
+    }
+    let rows = csv.read("price\n" + bad + "\n5\n")?
+    assert_eq(rows.len(), 2)
+    assert_eq(rows.row(1).text("price")?, "5")
+    assert(why(rows.row(0).text("price")).contains("UTF-8"))
+  }
 }

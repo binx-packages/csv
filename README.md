@@ -324,7 +324,7 @@ print(csv.write_with(rows, csv.Format(formulas: "marked", bom: true)))      // '
 
 ## Texts that aren't UTF-8
 
-A `String` is always UTF-8. `csv.read_bytes` takes a file with any bytes: numbers and dates are read as usual, `row.bytes("city")` gives a cell as it is, and `row.text("city")` fails and says so when the cell isn't UTF-8. For a file in Windows-1252 or UTF-16, turn it into text first with the [text](https://github.com/binx-packages/text) package: `csv.read(text.decode_windows1252(data))`.
+A `String` is always UTF-8. `csv.read_bytes` takes a file with any bytes: numbers and dates are read as usual, `row.bytes("city")` gives a cell as it is, and `row.text("city")` fails and says so when the cell isn't UTF-8. For a file in Windows-1252 or UTF-16, turn it into text first with the [text](https://github.com/binx-packages/text) package: `csv.read(text.decode_windows1252(data))`. The body of a web request may hold any bytes too, and `csv.read(req.body)` reads it in the same way.
 
 Writing takes such bytes with `w.raw(bytes)`. Then take `w.bytes()`, not `w.text_so_far()`.
 

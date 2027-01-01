@@ -115,13 +115,9 @@ fn resume(more: fn() -> Bytes?!, f: Format, from: Position) -> Stream! {
   stream.stream(more, cursor(f, from))
 }
 
+// (A text that came in a visitor's body may hold bytes that aren't text.)
 private fn of_text(text: String, f: Format) -> Cursor! {
-  var c = cursor(f, Position())
-  c.data = text.to_bytes()
-  c.text = text
-  c.is_text = true
-  c.last = true
-  c
+  of_bytes(text.to_bytes(), f)
 }
 
 private fn of_bytes(data: Bytes, f: Format) -> Cursor! {
